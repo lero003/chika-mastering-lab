@@ -12,3 +12,5 @@ tests/check-import.sh
 tests/check-studio.sh
 
 .venv/bin/python tests/delivery.py
+.venv/bin/python tests/standalone.py "dist/Chika Mastering Lab.app"
+.venv/bin/python tests/native_dsp.py

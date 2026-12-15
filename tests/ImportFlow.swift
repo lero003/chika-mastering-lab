@@ -8,8 +8,6 @@ import AVFoundation
         let work=root.appending(path:".build/test-"+UUID().uuidString)
         try fm.createDirectory(at:work,withIntermediateDirectories:true)
         defer { try? fm.removeItem(at:work) }
-        try fm.copyItem(at:root.appending(path:"scripts"),to:work.appending(path:"scripts"))
-        try fm.createSymbolicLink(at:work.appending(path:".venv"),withDestinationURL:root.appending(path:".venv"))
         let fixtures=work.appending(path:"試験 音源")
         try fm.createDirectory(at:fixtures,withIntermediateDirectories:true)
         let source=root.appending(path:".build/fixtures/1.wav")
@@ -36,6 +34,6 @@ import AVFoundation
                 precondition(f.length==415*4800)
             }
         }
-        print("PASS Swift → Python → library → A/B/C/D → sample")
+        print("PASS Swift → ChikaEngine → library → A/B/C/D → sample")
     }
 }

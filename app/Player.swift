@@ -2,6 +2,11 @@ import AVFoundation
 import SwiftUI
 import Observation
 
+enum Storage {
+    static let library = URL.applicationSupportDirectory.appending(path:"Chika Mastering Lab",directoryHint:.isDirectory)
+    static let music = URL.musicDirectory.appending(path:"Chika Mastering Lab",directoryHint:.isDirectory)
+}
+
 struct Cue: Decodable, Identifiable, Sendable {
     let label: String
     let time: Double
@@ -74,7 +79,7 @@ final class AudioSet: @unchecked Sendable {
 }
 
 @MainActor @Observable final class Player {
-    var root = Bundle.main.bundleURL.deletingLastPathComponent()
+    var root = Storage.library
     var songs: [Song] = []
     var song: Song?
     var sampleIndex: Int?
@@ -87,6 +92,7 @@ final class AudioSet: @unchecked Sendable {
     var version = 0 { didSet { if let audio { mixSelect(audio.mix,Int32(version)) } } }
     var volume = 0.70 { didSet { if let audio { mixVolume(audio.mix,Float(volume)) } } }
     var picks = UserDefaults.standard.dictionary(forKey:"picks") as? [String:Int]
+        ?? UserDefaults.standard.persistentDomain(forName:"local.chika.MasteringLab4")?["picks"] as? [String:Int]
         ?? UserDefaults.standard.persistentDomain(forName:"local.chika.MasteringLab3")?["picks"] as? [String:Int]
         ?? UserDefaults.standard.persistentDomain(forName:"local.chika.MasteringLab2")?["picks"] as? [String:Int]
         ?? UserDefaults.standard.persistentDomain(forName:"local.chika.MasteringLab")?["picks"] as? [String:Int] ?? [:]

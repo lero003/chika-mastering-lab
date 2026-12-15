@@ -92,7 +92,7 @@ struct SourceScan: Sendable {
         if source.count==1 { return source[0].path }
         return source.isEmpty ? "複数の曲やフォルダをドロップできます" : source.map(\.lastPathComponent).joined(separator:"  ·  ")
     }
-    init(root:URL=Bundle.main.bundleURL.deletingLastPathComponent()) {
+    init(root:URL=Storage.music) {
         self.root=root
         let fallback=root.appending(path:"output",directoryHint:.isDirectory)
         destination=UserDefaults.standard.url(forKey:"masterDestination") ?? fallback
@@ -100,7 +100,7 @@ struct SourceScan: Sendable {
     func initialScan() {
         guard !started else { return }
         started=true
-        let input=root.appending(path:"input",directoryHint:.isDirectory)
+        let input=UserDefaults.standard.url(forKey:"lastInputFolder") ?? root.appending(path:"input",directoryHint:.isDirectory)
         if FileManager.default.fileExists(atPath:input.path) { load([input]) }
     }
     func reset() {
@@ -120,6 +120,10 @@ struct SourceScan: Sendable {
         guard !busy, !items.isEmpty else { return }
         started=true
         source=items
+        if root == Storage.music, items.count==1, let url=items.first,
+           (try? url.resourceValues(forKeys:[.isDirectoryKey]))?.isDirectory==true {
+            UserDefaults.standard.set(url,forKey:"lastInputFolder")
+        }
         scanWarnings=[]
         reset()
         files=[]
@@ -159,7 +163,7 @@ struct SourceScan: Sendable {
         panel.canChooseFiles=false
         panel.canChooseDirectories=true
         panel.canCreateDirectories=true
-        panel.directoryURL=destination
+        panel.directoryURL=FileManager.default.fileExists(atPath:destination.path) ? destination : URL.musicDirectory
         panel.prompt="ここに書き出す"
         panel.message="選んだフォルダ内に、日時と補正名の付いた新しいフォルダを作成します。"
         panel.begin { result in

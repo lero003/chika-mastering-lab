@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 
 struct JobEvent: Decodable, Sendable {
     let kind: String
-    let key, name, message: String?
-    let total, index: Int?
-    let progress, lufs, peak, reduction: Double?
+    var key, name, message: String?
+    var total, index: Int?
+    var progress, lufs, peak, reduction: Double?
 }
 
 struct ImportJob: Sendable {
@@ -15,22 +15,30 @@ struct ImportJob: Sendable {
     var marker: URL { request.deletingPathExtension().appendingPathExtension("cancel") }
     func run(_ paths: [String], known: [String], destination: URL? = nil, preset: String = "", target: Double = -17.5, highpass: Bool = false, format: String = "alac", publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
-        let payload: [String:Any] = ["paths":paths,"known":known,"destination":destination?.path ?? "","preset":preset,"four":true,"target":target,"highpass":highpass,"format":format]
+        let files: [String]
+        if destination == nil {
+            let scan=SourceScan.scan(paths.map { URL(filePath:$0) },root:root)
+            for warning in scan.warnings {
+                await publish(JobEvent(kind:"failed",message:warning))
+            }
+            let store=root.appending(path:"Library").standardizedFileURL.path+"/"
+            files=scan.files.filter { !$0.standardizedFileURL.path.hasPrefix(store) }.map(\.path)
+        } else { files=paths }
+        let payload: [String:Any] = ["root":root.path,"library":Storage.library.path,"paths":files,"known":known,
+            "destination":destination?.path ?? "","preset":preset,"target":target,"highpass":highpass,"format":format]
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
             try? manager.removeItem(at:request)
             try? manager.removeItem(at:marker)
         }
         let worker = Process()
-        worker.executableURL = root.appending(path:".venv/bin/python")
-        worker.currentDirectoryURL = root
-        worker.arguments = ["-u",root.appending(path:destination == nil ? "scripts/ingest.py" : "scripts/export_album.py").path,request.path]
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONNOUSERSITE"] = "1"
-        env.removeValue(forKey:"PYTHONPATH")
-        worker.environment = env
+        #if ENGINE_TEST
+        worker.executableURL=URL(filePath:CommandLine.arguments[1])
+        #else
+        worker.executableURL=Bundle.main.executableURL?.deletingLastPathComponent().appending(path:"ChikaEngine")
+        #endif
+        worker.arguments=[request.path]
+        worker.environment=["PATH":"/usr/bin:/bin"]
         let channel = Pipe()
         worker.standardOutput = channel
         worker.standardError = FileHandle.nullDevice
@@ -43,7 +51,7 @@ struct ImportJob: Sendable {
         }
         worker.waitUntilExit()
         guard ended, worker.terminationStatus==0 else {
-            throw NSError(domain:"Lab",code:1,userInfo:[NSLocalizedDescriptionKey:"解析を完了できません。プロジェクト内の .venv、FFmpeg、空き容量を確認してください。"])
+            throw NSError(domain:"Lab",code:1,userInfo:[NSLocalizedDescriptionKey:"解析を完了できません。アプリの状態と空き容量を確認してください。"])
         }
     }
 }

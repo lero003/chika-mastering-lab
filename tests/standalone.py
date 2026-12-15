@@ -1,0 +1,68 @@
+"""Test the relocated app using only its private engine, with no search path."""
+from pathlib import Path
+import hashlib, json, math, os, plistlib, struct, subprocess, sys, tempfile, wave
+
+app=Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
+    root=Path(tmp)
+    moved=root/'移動したアプリ.app'
+    subprocess.run(['ditto',app,moved],check=True)
+    subprocess.run(['codesign','--verify','--deep','--strict',moved],check=True)
+    info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
+    assert info['CFBundleShortVersionString']=='5.0.0'
+    bundle=moved/'Contents'
+    tools=bundle/'MacOS'
+    for path in moved.rglob('*'):
+        assert not path.is_symlink()
+        if not path.is_file(): continue
+        assert path.suffix.lower() not in {'.m4a','.flac','.wav','.mp3','.py','.pyc','.json','.jpg','.png'}
+        assert all(t not in path.read_bytes() for t in (b'/Users/',b'/opt/homebrew/',b'/.venv/',b'/tmp/chika-codec.'))
+        if path.parent.name in ('Frameworks','MacOS'):
+            libs=subprocess.check_output(['otool','-L',path],text=True).splitlines()[1:]
+            assert all(s.strip().startswith(('/usr/lib/','/System/Library/','@executable_path/../Frameworks/','@rpath/')) for s in libs),libs
+    paths=[]
+    for i in range(2):
+        folder=root/str(i)
+        folder.mkdir()
+        path=folder/'曲.wav'
+        with wave.open(str(path),'wb') as out:
+            out.setparams((1,2,44100,0,'NONE',''))
+            out.writeframes(b''.join(struct.pack('<h',int(4096*math.sin(2*math.pi*(500+i*6000)*k/44100))) for k in range(44100*3)))
+        paths.append(str(path))
+    damaged=root/'broken.mp3'
+    damaged.write_bytes(b'broken')
+    def digest():
+        return [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
+    hashes=digest()
+    def invoke(**opts):
+        data=dict(root=str(root),paths=paths+[str(damaged)],preset='maximum',format='alac',target=-14,highpass=True,destination=str(root))
+        data.update(opts)
+        req=root/'request.json'
+        req.write_text(json.dumps(data))
+        reply=subprocess.check_output([tools/'ChikaEngine',req],env={'PATH':'','HOME':tmp},cwd=root,text=True,timeout=120)
+        rows=[json.loads(line) for line in reply.splitlines()]
+        assert rows[-1]['kind']=='done',rows
+        progress=[r['progress'] for r in rows if 'progress' in r]
+        assert progress==sorted(progress) and progress[-1]==1
+        return rows
+    for fmt,codec in [('alac','alac'),('wav','pcm_s24le'),('flac','flac'),('mp3','mp3')]:
+        rows=invoke(format=fmt)
+        saved=[r for r in rows if r['kind']=='saved']
+        assert len(saved)==2 and saved[0]['key']!=saved[1]['key'],rows
+        assert sum(r['kind']=='failed' for r in rows)==1
+        for row in saved:
+            f=Path(row['key'])
+            assert f.is_file() and f.is_relative_to(root)
+            assert row['peak']<=-1 and abs(row['lufs']+14)<.21,row
+            info=json.loads(subprocess.check_output([tools/'ffprobe','-v','error','-of','json','-show_streams',f],env={'PATH':''}))
+            a=info['streams'][0]
+            assert a['codec_name']==codec and int(a['sample_rate'])==48000 and a['channels']==2
+            if fmt!='mp3': assert int(a.get('bits_per_raw_sample') or a['bits_per_sample'])==24
+        print('PASS relocated',fmt,flush=True)
+    rows=invoke(paths=[paths[0],paths[0]],destination='')
+    assert [r['kind'] for r in rows if r['kind']!='progress']==['start','added','skip','done'],rows
+    song=json.loads(next(root.glob('Library/*/song.json')).read_text())
+    assert len(song['outputs'])==3 and all(abs(s['lufs']+17.5)<.15 for s in song['outputs'])
+    assert all((root/q['sample']).is_file() for q in song['cues'])
+    assert digest()==hashes
+    print('PASS standalone four-way import, deduplication, damaged input, path and signature checks')

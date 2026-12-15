@@ -14,7 +14,7 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
     @State private var compare = false
     @State private var session = ExportSession()
     var body: some Scene {
-        Window("Chika Mastering Lab 4", id:"main") {
+        Window("Chika Mastering Lab", id:"main") {
             VStack(spacing:0) {
                 HStack {
                     Image(systemName:"waveform").foregroundStyle(tones[1]).font(.title2)
@@ -38,6 +38,20 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
         }
         .defaultSize(width:1130,height:795)
         .commands {
+            CommandGroup(after:.appInfo) {
+                Button("同梱ライブラリとライセンス") {
+                    if let url=Bundle.main.url(forResource:"THIRD_PARTY",withExtension:"txt") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("試聴ライブラリをFinderで表示") {
+                    let folder=Storage.library.appending(path:"Library")
+                    do {
+                        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+                        NSWorkspace.shared.open(folder)
+                    } catch { NSApp.presentError(error) }
+                }
+            }
             CommandGroup(replacing:.newItem) {
                 Button(compare ? "試聴用の音源を追加…" : "インプット元を選択…") {
                     if compare {queue.choose(player)} else {session.chooseSource()}

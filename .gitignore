@@ -25,3 +25,14 @@
 !/tests/*.sh
 __pycache__/
 .DS_Store
+!/codecs.sh
+!/package.sh
+!/engine/
+/engine/*
+!/engine/*.hpp
+!/engine/*.mm
+!/THIRD_PARTY.md
+!/RELEASE.md
+!/tools/
+/tools/*
+!/tools/Icon.swift
