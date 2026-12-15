@@ -59,6 +59,8 @@ done
 [[ "$(plutil -extract sha256 raw "$records/log.json")" == "$digest" ]] || fail 'Submitted digest differs'
 print 'Accepted. Stapling ticket to the verified application.'
 xcrun stapler staple "$app"
+# The ticket must be readable when another user launches the app.
+chmod 644 "$app/Contents/CodeResources"
 verify_app() {
     codesign --verify --deep --strict "$1"
     xcrun stapler validate "$1"
@@ -67,9 +69,10 @@ verify_app() {
 }
 verify_app "$app"
 mkdir "$work/files"
-ditto -c -k --keepParent "$app" "$work/files/$archive"
+ditto -c -k --keepParent --norsrc --noextattr "$app" "$work/files/$archive"
 cp "$dir/$sources" "$work/files/"
-ditto -x -k "$work/files/$archive" "$work/final"
+unzip -q "$work/files/$archive" -d "$work/final"
+[[ -z "$(find "$work/final" -name '._*' -print -quit)" ]] || fail "Unexpected AppleDouble metadata"
 verify_app "$work/final/Chika Mastering Lab.app"
 .venv/bin/python tests/standalone.py "$work/final/Chika Mastering Lab.app"
 (cd "$work/files" && shasum -a 256 *.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
