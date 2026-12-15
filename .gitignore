@@ -1,0 +1,27 @@
+# Explicitly allow source only. User media and local reports stay outside Git.
+/*
+!/.gitignore
+!/README.md
+!/build.sh
+!/test.sh
+!/requirements.in
+!/requirements.txt
+!/app/
+/app/*
+!/app/*.swift
+!/app/Mixer.c
+!/app/Mixer.h
+!/scripts/
+/scripts/*
+!/scripts/measure.py
+!/scripts/master.py
+!/scripts/ingest.py
+!/scripts/export_album.py
+!/scripts/finishing.py
+!/tests/
+/tests/*
+!/tests/*.swift
+!/tests/*.py
+!/tests/*.sh
+__pycache__/
+.DS_Store

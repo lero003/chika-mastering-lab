@@ -1,0 +1,286 @@
+import SwiftUI
+import AppKit
+
+private let mint = Correction.natural.tint
+
+struct Studio: View {
+    let session: ExportSession
+    @State private var hovering=false
+    @State private var details=false
+
+    var body: some View {
+        HStack(spacing:0) {
+            VStack(alignment:.leading,spacing:19) {
+                HStack {
+                    Text("マスタリング").font(.system(size:26,weight:.bold))
+                    Spacer()
+                    Label("原音を保持",systemImage:"lock").font(.subheadline).foregroundStyle(.secondary)
+                }
+                VStack(spacing:13) {
+                    LocationRow(label:"インプット元",icon:"folder.badge.plus",title:session.sourceTitle,
+                                path:session.sourcePath,action:session.chooseSource)
+                    LocationRow(label:"アウトプット先",icon:"square.and.arrow.down",title:session.destination.lastPathComponent,
+                                path:session.destination.path,action:session.chooseDestination)
+                }.disabled(session.busy)
+                VStack(alignment:.leading,spacing:11) {
+                    Text("補正の強さ").font(.headline)
+                    HStack(spacing:10) {
+                        ForEach(Correction.allCases) { style in
+                            PresetButton(style:style,selected:session.setting==style) {
+                                session.reset()
+                                session.setting=style
+                            }
+                        }
+                    }.disabled(session.busy)
+                    Text(session.setting == .maximum ? "最高補正は声やシンバルがこもって聴こえる場合があります。" : "高音のざらつきが気になるときは、強め補正を試してください。")
+                        .font(.subheadline).foregroundStyle(session.setting == .maximum ? Correction.maximum.tint : .secondary)
+                }
+                DeliverySettings(session:session).disabled(session.busy)
+                Spacer(minLength:0)
+                VStack(alignment:.leading,spacing:12) {
+                    if session.busy {
+                        HStack {
+                            Text(session.stopping ? "停止しています…" : session.phase).font(.headline)
+                            Spacer()
+                            Text(session.progress,format:.percent.precision(.fractionLength(0))).monospacedDigit()
+                        }
+                        ProgressView(value:session.progress).tint(mint)
+                    } else {
+                        HStack {
+                            if !session.message.isEmpty {
+                                Label(session.message,systemImage:session.result == nil ? "info.circle" : "checkmark.circle.fill")
+                                    .foregroundStyle(session.result == nil ? Color.orange : mint)
+                            } else {
+                                Text(session.format=="mp3" ? "MP3  ·  48 kHz  ·  320 kbps" : session.format.uppercased()+"  ·  48 kHz  ·  24 bit").monospacedDigit()
+                                Spacer()
+                                Text("上限  −1.0 dBTP").monospacedDigit()
+                            }
+                            if !session.issues.isEmpty {
+                                Spacer()
+                                Button("詳細 \(session.issues.count) 件") { details=true }
+                                    .popover(isPresented:$details) {
+                                        ScrollView { Text(session.issues.joined(separator:"\n\n")).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding() }
+                                            .frame(width:370,height:200)
+                                    }
+                            }
+                        }.font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if session.busy {
+                        Button { session.stop() } label: {
+                            Label("書き出しを中止",systemImage:"stop.circle").frame(maxWidth:.infinity).frame(height:48)
+                                .background(.white.opacity(0.08),in:.rect(cornerRadius:11))
+                        }.buttonStyle(.plain).disabled(session.stopping)
+                    } else {
+                        HStack(spacing:10) {
+                            if let folder=session.result {
+                                Button { NSWorkspace.shared.open(folder) } label: {
+                                    Label("保存先を開く",systemImage:"folder.fill").font(.headline)
+                                        .frame(maxWidth:.infinity).frame(height:48)
+                                        .background(mint,in:.rect(cornerRadius:11)).foregroundStyle(.black)
+                                }.buttonStyle(.plain)
+                            }
+                            Button { session.start() } label: {
+                                Label(session.result == nil ? "\(session.selected.count) 曲を書き出す" : "もう一度書き出す",systemImage:"square.and.arrow.up")
+                                    .font(.system(size:16,weight:.semibold)).frame(maxWidth:.infinity).frame(height:48)
+                                    .foregroundStyle(session.result == nil ? Color.black : Color.white)
+                                    .background(session.result == nil ? mint : .white.opacity(0.09),in:.rect(cornerRadius:11))
+                            }.buttonStyle(.plain).disabled(session.locked || session.selected.isEmpty)
+                                .opacity(session.locked || session.selected.isEmpty ? 0.42 : 1)
+                        }
+                    }
+                    Text(session.result?.lastPathComponent ?? "日時と補正名の付いた新しいフォルダに保存します。")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth:.infinity)
+                }
+            }.padding(.horizontal,30).padding(.vertical,24).frame(maxWidth:.infinity)
+            Divider()
+            TrackQueue(session:session).frame(minWidth:300,idealWidth:340,maxWidth:365)
+        }
+        .background(Color(red:0.084,green:0.092,blue:0.118))
+        .overlay {
+            if hovering {
+                ZStack {
+                    RoundedRectangle(cornerRadius:15).fill(.black.opacity(0.88))
+                    RoundedRectangle(cornerRadius:15).strokeBorder(mint,style:StrokeStyle(lineWidth:2,dash:[8,5]))
+                    Label(session.busy ? "書き出し中です" : "ドロップしてインプット元を変更",systemImage:"tray.and.arrow.down.fill")
+                        .font(.title2).foregroundStyle(mint)
+                }.padding(12).allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for:URL.self) { items,_ in
+            let local=items.filter(\.isFileURL)
+            guard !session.busy,!local.isEmpty else { return false }
+            session.load(local)
+            return true
+        } isTargeted: { hovering=$0 }
+        .task { session.initialScan() }
+    }
+}
+
+private struct LocationRow: View {
+    let label: String
+    let icon: String
+    let title: String
+    let path: String
+    let action: () -> Void
+    @State private var hover=false
+    var body: some View {
+        Button(action:action) {
+            HStack(spacing:16) {
+                Image(systemName:icon).font(.system(size:22,weight:.medium))
+                    .foregroundStyle(mint).frame(width:42,height:42).background(mint.opacity(0.09),in:.rect(cornerRadius:10))
+                VStack(alignment:.leading,spacing:4) {
+                    Text(label).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    Text(title).font(.system(size:17,weight:.semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength:0)
+                Text("選択…").font(.headline).padding(.horizontal,14).padding(.vertical,8)
+                    .background(.white.opacity(0.09),in:.rect(cornerRadius:8))
+            }.padding(.horizontal,16).frame(height:92)
+                .background(.white.opacity(hover ? 0.085 : 0.042),in:.rect(cornerRadius:13))
+                .overlay(RoundedRectangle(cornerRadius:13).stroke(hover ? mint.opacity(0.65) : .white.opacity(0.10)))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hover=$0 }.help(path)
+        .accessibilityLabel(label+"を選択").accessibilityValue(path)
+    }
+}
+
+private struct PresetButton: View {
+    let style: Correction
+    let selected: Bool
+    let action: () -> Void
+    private var heights: [CGFloat] {
+        switch style {
+        case .natural: [5,9,16,8,12,6,10,5]
+        case .strong: [7,15,22,11,18,9,14,7]
+        case .maximum: [9,18,28,15,25,12,21,10]
+        }
+    }
+    var body: some View {
+        Button(action:action) {
+            VStack(alignment:.leading,spacing:7) {
+                HStack(spacing:3) {
+                    ForEach(heights.indices,id:\.self) { i in
+                        Capsule().fill(style.tint).frame(width:3,height:heights[i])
+                    }
+                    Spacer()
+                    Image(systemName:selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3).foregroundStyle(selected ? style.tint : .secondary)
+                }.frame(height:29).accessibilityHidden(true)
+                Text(style.name).font(.system(size:16,weight:.semibold))
+                Text(style.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+            }.padding(14).frame(maxWidth:.infinity,alignment:.leading)
+                .background(style.tint.opacity(selected ? 0.11 : 0.025),in:.rect(cornerRadius:12))
+                .overlay(RoundedRectangle(cornerRadius:12).stroke(selected ? style.tint.opacity(0.9) : .white.opacity(0.10),lineWidth:selected ? 1.5 : 1))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct TrackQueue: View {
+    let session: ExportSession
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("書き出す曲").font(.title3.bold())
+                Spacer()
+                Text("\(session.selected.count) / \(session.files.count) 曲").font(.callout.monospacedDigit()).foregroundStyle(mint)
+            }.padding(.top,24)
+            HStack {
+                Button(session.selected.count==session.files.count ? "すべて解除" : "すべて選択") {
+                    session.reset()
+                    session.selected=session.selected.count==session.files.count ? [] : Set(session.files)
+                }.disabled(session.locked || session.files.isEmpty)
+                Spacer()
+                Button { session.load(session.source) } label: { Label("再読み込み",systemImage:"arrow.clockwise") }
+                    .disabled(session.locked || session.source.isEmpty)
+            }.buttonStyle(.plain).foregroundStyle(.secondary)
+            Divider()
+            if session.scanning {
+                Spacer()
+                ProgressView("曲を確認中…").frame(maxWidth:.infinity)
+                Spacer()
+            } else if session.files.isEmpty {
+                ContentUnavailableView("音源を選択",systemImage:"music.note.list",description:Text("M4A、WAV、FLAC、MP3、AIFF などに対応"))
+            } else {
+                ScrollViewReader { reader in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:5) {
+                            ForEach(session.files,id:\.self) { url in
+                                QueueRow(session:session,url:url).id(url)
+                            }
+                        }
+                    }.onChange(of:session.current) { _,url in
+                        if let url { reader.scrollTo(url,anchor:.center) }
+                    }
+                }
+            }
+            Text("ファイルやフォルダのドロップで入れ替え").font(.caption).foregroundStyle(.secondary).padding(.bottom,18)
+        }.padding(.horizontal,20).background(.black.opacity(0.17))
+    }
+}
+
+private struct QueueRow: View {
+    let session: ExportSession
+    let url:URL
+    var body: some View {
+        HStack(spacing:10) {
+            Toggle(isOn:Binding(get:{session.selected.contains(url)},set:{ value in
+                session.reset()
+                if value {session.selected.insert(url)} else {session.selected.remove(url)}
+            })) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text(url.deletingPathExtension().lastPathComponent).lineLimit(1).truncationMode(.middle)
+                    Text(session.results[url] ?? (url.deletingLastPathComponent().lastPathComponent+"   ·   "+url.pathExtension.uppercased()))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }.padding(.leading,4).frame(maxWidth:.infinity,alignment:.leading)
+            }.toggleStyle(.checkbox).tint(mint).disabled(session.busy).help(url.path)
+            if let saved=session.written[url] {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([saved]) } label: {
+                    Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
+                }.buttonStyle(.plain).accessibilityLabel("保存した曲を表示").help(saved.path)
+            } else if let reason=session.failures[url] {
+                Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange).help(reason)
+            } else if session.active.contains(url) {
+                ProgressView().controlSize(.small)
+            }
+        }.frame(height:43).padding(.horizontal,7)
+            .background(mint.opacity(session.active.contains(url) ? 0.09 : 0),in:.rect(cornerRadius:7))
+    }
+}
+
+private struct DeliverySettings: View {
+    @Bindable var session: ExportSession
+    var body: some View {
+        VStack(alignment:.leading,spacing:11) {
+            HStack(spacing:18) {
+                VStack(alignment:.leading,spacing:7) {
+                    Text("目標ラウドネス").font(.headline)
+                    Picker("目標ラウドネス",selection:$session.target) {
+                        Text("鑑賞用  −17.5 LUFS").tag(-17.5)
+                        Text("配信向け  −14 LUFS").tag(-14.0)
+                    }.pickerStyle(.segmented).labelsHidden()
+                }
+                VStack(alignment:.leading,spacing:7) {
+                    Text("出力形式").font(.headline)
+                    Picker("出力形式",selection:$session.format) {
+                        ForEach(["alac","wav","flac","mp3"],id:\.self) { format in
+                            Text(format.uppercased()).tag(format)
+                        }
+                    }.pickerStyle(.segmented).labelsHidden()
+                }
+            }
+            HStack {
+                Toggle("30 Hz 以下を軽減",isOn:$session.highpass)
+                    .toggleStyle(.switch).tint(mint).controlSize(.small)
+                    .help("30 Hz のハイパスフィルターで超低域を緩やかに抑えます。")
+                Spacer()
+                Text("ピーク保護を優先し、目標より小さく仕上がる場合があります。")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .onChange(of:session.format) { session.reset() }
+        .onChange(of:session.target) { session.reset() }
+        .onChange(of:session.highpass) { session.reset() }
+    }
+}

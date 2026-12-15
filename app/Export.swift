@@ -1,0 +1,234 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum Correction: String, CaseIterable, Identifiable {
+    case natural, strong, maximum
+    var id: String { rawValue }
+    var name: String {
+        switch self { case .natural: "自然補正"; case .strong: "強め補正"; case .maximum: "最高補正" }
+    }
+    var caption: String {
+        switch self {
+        case .natural: "声の明るさを残す"
+        case .strong: "耳に刺さる音を抑える"
+        case .maximum: "高域を最も強く抑える"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .natural: Color(red:0.39,green:0.91,blue:0.73)
+        case .strong: Color(red:1,green:0.72,blue:0.42)
+        case .maximum: Color(red:1,green:0.56,blue:0.62)
+        }
+    }
+}
+
+struct SourceScan: Sendable {
+    var files: [URL] = []
+    var warnings: [String] = []
+    static let formats: Set<String> = ["m4a","flac","wav","wave","aif","aiff","aifc","aac","mp3","ogg","opus","caf"]
+    static func scan(_ urls: [URL],root:URL) -> SourceScan {
+        let fs=FileManager.default
+        let omitted=Set(["output","analysis","Library"].map { root.appending(path:$0).standardizedFileURL.path })
+        var result=SourceScan()
+        var seen=Set<String>()
+        func walk(_ url:URL,top:Bool) {
+            if Task.isCancelled { return }
+            do {
+                let details=try url.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey,.isRegularFileKey])
+                if details.isSymbolicLink == true { return }
+                if details.isDirectory == true {
+                    if !top && (omitted.contains(url.standardizedFileURL.path) || url.pathExtension=="app" ||
+                        url.lastPathComponent.range(of:#"^\d{4}-\d{2}-\d{2} \d{6} (自然|強め|最高)補正"#,options:.regularExpression) != nil) { return }
+                    let contents=try fs.contentsOfDirectory(at:url,includingPropertiesForKeys:[.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles])
+                    for item in contents.sorted(by:{$0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending}) {
+                        walk(item,top:false)
+                    }
+                } else if details.isRegularFile == true && formats.contains(url.pathExtension.lowercased()) {
+                    if seen.insert(url.standardizedFileURL.path).inserted { result.files.append(url) }
+                } else if top { result.warnings.append(url.lastPathComponent+"　対応していない形式です") }
+            } catch { result.warnings.append(url.lastPathComponent+"　"+error.localizedDescription) }
+        }
+        for url in urls { walk(url.resolvingSymlinksInPath(),top:true) }
+        return result
+    }
+}
+
+@MainActor @Observable final class ExportSession {
+    let root: URL
+    var source: [URL] = []
+    var files: [URL] = []
+    var selected = Set<URL>()
+    var destination: URL
+    var setting: Correction = .natural
+    var target = -17.5
+    var highpass = false
+    var format = "alac"
+    var results = [URL:String]()
+    var active = Set<URL>()
+    var belowTarget = 0
+    var scanning = false
+    var busy = false
+    var stopping = false
+    var progress = 0.0
+    var current: URL?
+    var phase = ""
+    var message = ""
+    var result: URL?
+    var written = [URL:URL]()
+    var failures = [URL:String]()
+    var issues: [String] = []
+    private var scanWarnings: [String] = []
+    private var job: ImportJob?
+    private var scanTask: Task<SourceScan,Never>?
+    private var generation=0
+    private var started=false
+    var locked: Bool { busy || scanning }
+    var sourceTitle: String {
+        if source.count==1 { return source[0].lastPathComponent }
+        return source.isEmpty ? "曲またはフォルダを選択" : "\(source.count) 項目を選択"
+    }
+    var sourcePath: String {
+        if source.count==1 { return source[0].path }
+        return source.isEmpty ? "複数の曲やフォルダをドロップできます" : source.map(\.lastPathComponent).joined(separator:"  ·  ")
+    }
+    init(root:URL=Bundle.main.bundleURL.deletingLastPathComponent()) {
+        self.root=root
+        let fallback=root.appending(path:"output",directoryHint:.isDirectory)
+        destination=UserDefaults.standard.url(forKey:"masterDestination") ?? fallback
+    }
+    func initialScan() {
+        guard !started else { return }
+        started=true
+        let input=root.appending(path:"input",directoryHint:.isDirectory)
+        if FileManager.default.fileExists(atPath:input.path) { load([input]) }
+    }
+    func reset() {
+        phase=""
+        result=nil
+        message=""
+        progress=0
+        current=nil
+        results=[:]
+        active=[]
+        belowTarget=0
+        written=[:]
+        failures=[:]
+        issues=scanWarnings
+    }
+    func load(_ items:[URL]) {
+        guard !busy, !items.isEmpty else { return }
+        started=true
+        source=items
+        scanWarnings=[]
+        reset()
+        files=[]
+        selected=[]
+        scanning=true
+        generation+=1
+        let number=generation
+        scanTask?.cancel()
+        let task=Task.detached(priority:.userInitiated) { [root] in SourceScan.scan(items,root:root) }
+        scanTask=task
+        Task {
+            let scan=await task.value
+            guard number==generation else { return }
+            files=scan.files
+            selected=Set(files)
+            scanWarnings=scan.warnings
+            issues=scan.warnings
+            if files.isEmpty { message="対応する曲がありません。インプット元を変更してください。" }
+            scanning=false
+        }
+    }
+    func chooseSource() {
+        guard !busy else { return }
+        let panel=NSOpenPanel()
+        panel.canChooseFiles=true
+        panel.canChooseDirectories=true
+        panel.allowsMultipleSelection=true
+        panel.prompt="選択"
+        panel.message="曲またはフォルダを選択してください。選択後に対象曲を絞り込めます。"
+        panel.allowedContentTypes=[.audio,.folder]+SourceScan.formats.compactMap { UTType(filenameExtension:$0) }
+        if let first=source.first { panel.directoryURL=first.deletingLastPathComponent() }
+        panel.begin { if $0 == .OK { self.load(panel.urls) } }
+    }
+    func chooseDestination() {
+        guard !busy else { return }
+        let panel=NSOpenPanel()
+        panel.canChooseFiles=false
+        panel.canChooseDirectories=true
+        panel.canCreateDirectories=true
+        panel.directoryURL=destination
+        panel.prompt="ここに書き出す"
+        panel.message="選んだフォルダ内に、日時と補正名の付いた新しいフォルダを作成します。"
+        panel.begin { result in
+            guard result == .OK, let url=panel.url else { return }
+            self.destination=url
+            UserDefaults.standard.set(url,forKey:"masterDestination")
+            self.reset()
+        }
+    }
+    func start() {
+        guard !locked,!selected.isEmpty else { return }
+        let list=files.filter { selected.contains($0) }
+        guard !list.isEmpty else { return }
+        reset()
+        let manager=FileManager.default
+        if destination.standardizedFileURL.path == root.appending(path:"output").path {
+            do { try manager.createDirectory(at:destination,withIntermediateDirectories:true) }
+            catch { issues.append(error.localizedDescription);return }
+        }
+        guard manager.isWritableFile(atPath:destination.path) else {
+            message="保存できません。アウトプット先を変更してください。"
+            return
+        }
+        let work=ImportJob(root:root)
+        job=work
+        busy=true
+        stopping=false
+        phase="書き出しの準備中…"
+        Task {
+            defer { self.busy=false;self.job=nil; self.current=nil; self.active=[] }
+            var cancelled=false
+            do {
+                try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,target:target,highpass:highpass,format:format) { event in
+                    let n=event.index ?? 0
+                    let original=list.indices.contains(n-1) ? list[n-1] : nil
+                    self.progress=event.progress ?? self.progress
+                    switch event.kind {
+                    case "start": if let key=event.key { self.result=URL(filePath:key,directoryHint:.isDirectory) }
+                    case "progress":
+                        if let original { self.active.insert(original) }
+                        if self.current == nil { self.current=original }
+                        self.phase="完了 \(self.written.count+self.failures.count) / \(list.count) 曲　処理中 \(self.active.count) 曲"
+                    case "saved":
+                        if let original,let file=event.key {
+                            self.written[original]=URL(filePath:file)
+                            self.results[original]=event.message
+                            if let level=event.lufs,level<self.target-0.25 { self.belowTarget+=1 }
+                        }
+                    case "failed":
+                        let info=event.message ?? "書き出せませんでした"
+                        self.issues.append((event.name ?? "")+"　"+info)
+                        if let original { self.failures[original]=info }
+                    case "stopped": cancelled=true
+                    default: break
+                    }
+                    if let original,event.kind=="saved" || event.kind=="failed" {
+                        self.active.remove(original)
+                        if self.current==original { self.current=self.active.first }
+                    }
+                }
+            } catch { issues.append(error.localizedDescription) }
+            if written.isEmpty { result=nil }
+            message=(cancelled ? "中止しました　" : "")+"\(written.count) / \(list.count) 曲を書き出しました"
+            if belowTarget>0 { message+="　目標未満 \(belowTarget) 曲" }
+        }
+    }
+    func stop() {
+        guard let job else { return }
+        do { try Data().write(to:job.marker); stopping=true }
+        catch { issues.append(error.localizedDescription) }
+    }
+}
