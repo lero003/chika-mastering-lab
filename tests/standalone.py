@@ -11,6 +11,13 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
     assert info['CFBundleShortVersionString']=='5.0.0'
     bundle=moved/'Contents'
+    assert info['CFBundleVersion']=='50002'
+    license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
+    assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
+    notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
+    assert notices.startswith(license_text)
+    for term in [b'GNU LIBRARY GENERAL PUBLIC LICENSE', b'GNU LESSER GENERAL PUBLIC LICENSE', b'FFmpeg 9.1', b'LAME 4.1']:
+        assert term in notices,term
     tools=bundle/'MacOS'
     for path in moved.rglob('*'):
         assert not path.is_symlink()

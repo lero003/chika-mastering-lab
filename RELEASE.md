@@ -1,6 +1,6 @@
 # Chika Mastering Lab 5.0.0 のリリース手順
 
-ビルド番号は 50001、識別子は `dev.hazakura.ChikaMasteringLab` です。配布候補は macOS 15 以降の Apple Silicon 向けです。一般公開前にアプリ本体のライセンスと配布条件を決定してください。
+ビルド番号は 50002、識別子は `dev.hazakura.ChikaMasteringLab` です。配布候補は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg と LAME のライセンス表示とソースを同梱します。
 
 ## 配布候補を作る
 
@@ -17,27 +17,44 @@ SIGN_IDENTITY="${SIGN_IDENTITY:?Developer ID Application required}" ./build.sh
 
 署名対象はアプリ本体、ヘルパー、同梱の動的ライブラリです。`package.sh` は Developer ID 署名、タイムスタンプ、Hardened Runtime を確認し、アプリの ZIP、コーデックのソース ZIP、SHA256SUMS を作ります。アップロードは行いません。
 
-## 公証と公開前の確認
+## Apple 公証
 
-Apple に提出する許可と、同じチームの認証済みキーチェーンプロファイルを用意します。ZIP を提出し、公証結果が Accepted になった場合だけチケットを付けます。
+配布に使った Developer ID と同じチームの認証情報を、以下のどちらかの方法で環境変数に設定します。
+
+- キーチェーンに登録済みの場合は `NOTARY_PROFILE` にプロファイル名を指定します。
+- App Store Connect の場合は `APPLE_API_KEY_PATH` に秘密鍵ファイルのパス、`APPLE_API_KEY` にキー ID を指定します。標準の `AuthKey_<ID>.p8` 形式なら ID を省略できます。チーム用キーには `APPLE_API_ISSUER` を設定します。個人用キーの場合は未設定にします。
+
+秘密鍵や認証情報はプロジェクト外で管理してください。キーチェーンのプロファイルを優先します。
 
 ```sh
-xcrun notarytool submit dist/release/ChikaMasteringLab-5.0.0-macOS-arm64.zip \
-  --keychain-profile "${NOTARY_PROFILE:?Keychain profile required}" --wait
+./notarize.sh check
 ```
 
-Accepted を確認後、同じビルドに対して次の手順を実施します。
+署名、同梱ライセンス、ZIP の SHA-256、展開したアプリの動作を確認し、Apple への認証をテストします。アプリの送信は行いません。
+
+Apple に送信する配布候補が確定したら、次のコマンドでアプリ ZIP を提出します。
 
 ```sh
-app="dist/Chika Mastering Lab.app"
-xcrun stapler staple "$app"
+./notarize.sh submit
+```
+
+処理待ちで中断した場合は、同じ ZIP を保持したまま `./notarize.sh resume` で再開できます。提出記録と判定ログは `.build/notary/` 内の ZIP のハッシュ値ごとのフォルダに保存されます。
+
+Apple が Accepted を返し、判定ログの SHA-256 が提出物と一致したら、展開したコピーにチケットを付けます。再圧縮の前後で署名、チケット、配布ポリシー、Gatekeeper を確認し、展開後のアプリで書き出しテストを実行します。検証を通った配布物だけが `dist/notarized/` に出力されます。`dist/release/` には提出前の ZIP を保持します。
+
+## 公開前の確認
+
+1. `(cd dist/notarized && shasum -a 256 -c SHA256SUMS)` を実行します。
+2. GitHub の下書きに公証済みアプリ ZIP、コーデックのソース ZIP、SHA256SUMS を添付します。下書きから再取得し、ローカルのハッシュ値との一致を確認します。
+3. ダウンロードしたアプリを別のフォルダに展開し、次を実行します。
+
+```sh
+app="Chika Mastering Lab.app"
+codesign --verify --deep --strict "$app"
 xcrun stapler validate "$app"
+syspolicy_check distribution "$app"
 spctl --assess --type execute --verbose=4 "$app"
-./package.sh
-(cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
 
-- 公証後の ZIP を新しい場所に展開し、展開されたアプリに対して再度 `stapler validate`、`spctl`、`tests/standalone.py` を実行します。
-- 開発環境のない別の Mac で、ダウンロードから初回起動、音源の追加、A〜D の切り替え、4 形式の書き出しをチェックします。
-- GitHub の下書きに未公証の候補があれば、公証後の ZIP と SHA256SUMS に差し替えます。ソース ZIP も合わせてダウンロードし、チェックサムを再検証します。
-- README とリリース本文の公開状態、バージョン、動作確認環境、制限を実態に合わせます。対象コミットと公開範囲を確認してから公開します。
+4. 開発環境のない別の Mac でも、ブラウザからダウンロードし、初回起動、音源の追加、A〜D の切り替え、4 形式の書き出しを確認します。
+5. README とリリース本文の公開状態、対象コミット、バージョン、動作確認環境を見直します。リポジトリの一般公開とリリースの公開は個別に行います。

@@ -19,7 +19,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>ChikaLab</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Chika.icns</string>
-<key>CFBundleVersion</key><string>50001</string>
+<key>CFBundleVersion</key><string>50002</string>
 <key>CFBundleShortVersionString</key><string>5.0.0</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
@@ -31,7 +31,12 @@ xcrun swift tools/Icon.swift "$stage/Chika.iconset"
 iconutil -c icns "$stage/Chika.iconset" -o "$res/Chika.icns"
 cp .build/codecs/bin/{ffmpeg,ffprobe} "$bin/"
 cp .build/codecs/lib/*.dylib "$lib/"
-cat THIRD_PARTY.md .build/codecs/licenses/*.txt > "$res/THIRD_PARTY.txt"
+cp LICENSE "$res/LICENSE.txt"
+{
+    cat LICENSE
+    printf '\n'
+    cat THIRD_PARTY.md .build/codecs/licenses/*.txt
+} > "$res/THIRD_PARTY.txt"
 xcrun clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -framework Accelerate -framework Foundation engine/Engine.mm -o "$bin/ChikaEngine"
 xcrun clang -std=c11 -O3 -Wall -Wextra -Werror -c app/Mixer.c -o .build/Mixer.o
 xcrun swiftc -swift-version 6 -O -parse-as-library -import-objc-header app/Mixer.h app/*.swift .build/Mixer.o -o "$bin/ChikaLab"
