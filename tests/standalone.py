@@ -11,7 +11,8 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
     assert info['CFBundleShortVersionString']=='5.0.0'
     bundle=moved/'Contents'
-    assert info['CFBundleVersion']=='50002'
+    assert info['CFBundleVersion']=='50003'
+    assert info['ChikaReleaseVersion']=='5.0.0-beta.1'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
@@ -59,6 +60,7 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
         assert sum(r['kind']=='failed' for r in rows)==1
         for row in saved:
             f=Path(row['key'])
+            assert f'最高補正 -14 LUFS {fmt.upper()}' in f.parent.name
             assert f.is_file() and f.is_relative_to(root)
             assert row['peak']<=-1 and abs(row['lufs']+14)<.21,row
             info=json.loads(subprocess.check_output([tools/'ffprobe','-v','error','-of','json','-show_streams',f],env={'PATH':''}))

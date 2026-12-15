@@ -60,10 +60,25 @@ struct SourceScan: Sendable {
     var files: [URL] = []
     var selected = Set<URL>()
     var destination: URL
-    var setting: Correction = .natural
-    var target = -17.5
-    var highpass = false
-    var format = "alac"
+    private let defaults: UserDefaults
+    static let formats = ["alac","wav","flac","mp3"]
+    var setting: Correction { didSet { defaults.set(setting.rawValue,forKey:"exportCorrection") } }
+    var target: Double { didSet { defaults.set(target,forKey:"exportTarget") } }
+    var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
+    var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
+    var isDefault: Bool { setting == .natural && target == -17.5 && !highpass && format == "alac" }
+    func restoreDefaults() {
+        guard !busy else { return }
+        setting = .natural
+        target = -17.5
+        format = "alac"
+        highpass = false
+        reset()
+    }
+    static func summary(_ event:JobEvent) -> String? {
+        guard let message=event.message, let reduction=event.reduction, reduction>=0.1 else { return event.message }
+        return message + String(format:" · GR %.1f dB",reduction)
+    }
     var results = [URL:String]()
     var active = Set<URL>()
     var belowTarget = 0
@@ -92,15 +107,21 @@ struct SourceScan: Sendable {
         if source.count==1 { return source[0].path }
         return source.isEmpty ? "複数の曲やフォルダをドロップできます" : source.map(\.lastPathComponent).joined(separator:"  ·  ")
     }
-    init(root:URL=Storage.music) {
+    init(root:URL=Storage.music, defaults:UserDefaults = .standard) {
         self.root=root
+        self.defaults=defaults
+        setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
+        target=defaults.double(forKey:"exportTarget") == -14 ? -14 : -17.5
+        highpass=defaults.bool(forKey:"exportHighpass")
+        let saved=defaults.string(forKey:"exportFormat") ?? ""
+        format=Self.formats.contains(saved) ? saved : "alac"
         let fallback=root.appending(path:"output",directoryHint:.isDirectory)
-        destination=UserDefaults.standard.url(forKey:"masterDestination") ?? fallback
+        destination=defaults.url(forKey:"masterDestination") ?? fallback
     }
     func initialScan() {
         guard !started else { return }
         started=true
-        let input=UserDefaults.standard.url(forKey:"lastInputFolder") ?? root.appending(path:"input",directoryHint:.isDirectory)
+        let input=defaults.url(forKey:"lastInputFolder") ?? root.appending(path:"input",directoryHint:.isDirectory)
         if FileManager.default.fileExists(atPath:input.path) { load([input]) }
     }
     func reset() {
@@ -122,7 +143,7 @@ struct SourceScan: Sendable {
         source=items
         if root == Storage.music, items.count==1, let url=items.first,
            (try? url.resourceValues(forKeys:[.isDirectoryKey]))?.isDirectory==true {
-            UserDefaults.standard.set(url,forKey:"lastInputFolder")
+            defaults.set(url,forKey:"lastInputFolder")
         }
         scanWarnings=[]
         reset()
@@ -165,11 +186,11 @@ struct SourceScan: Sendable {
         panel.canCreateDirectories=true
         panel.directoryURL=FileManager.default.fileExists(atPath:destination.path) ? destination : URL.musicDirectory
         panel.prompt="ここに書き出す"
-        panel.message="選んだフォルダ内に、日時と補正名の付いた新しいフォルダを作成します。"
+        panel.message="選んだフォルダ内に、日時・補正名・目標音量・形式ごとに新しいフォルダを作成します。"
         panel.begin { result in
             guard result == .OK, let url=panel.url else { return }
             self.destination=url
-            UserDefaults.standard.set(url,forKey:"masterDestination")
+            self.defaults.set(url,forKey:"masterDestination")
             self.reset()
         }
     }
@@ -209,7 +230,7 @@ struct SourceScan: Sendable {
                     case "saved":
                         if let original,let file=event.key {
                             self.written[original]=URL(filePath:file)
-                            self.results[original]=event.message
+                            self.results[original]=Self.summary(event)
                             if let level=event.lufs,level<self.target-0.25 { self.belowTarget+=1 }
                         }
                     case "failed":

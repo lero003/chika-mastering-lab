@@ -19,6 +19,14 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
                 HStack {
                     Image(systemName:"waveform").foregroundStyle(tones[1]).font(.title2)
                     Text("Chika Mastering Lab").font(.headline)
+                    if let version=Bundle.main.object(forInfoDictionaryKey:"ChikaReleaseVersion") as? String,
+                       version.contains("-beta.") {
+                        Text("Beta " + (version.components(separatedBy:"-beta.").last ?? ""))
+                            .font(.caption.weight(.semibold)).foregroundStyle(tones[1])
+                            .padding(.horizontal,7).padding(.vertical,3)
+                            .background(tones[1].opacity(0.12),in:.capsule)
+                            .help(version)
+                    }
                     Spacer()
                     Picker("画面", selection:$compare) {
                         Text("マスタリング").tag(false)

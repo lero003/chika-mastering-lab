@@ -24,11 +24,11 @@ struct Staging {
     }
     ~Staging(){[fm() removeItemAtPath:path error:nil];}
 };
-inline Text allocate(Text parent,int preset){
+inline Text allocate(Text parent,int preset,double target,Text format){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
-    Text base=[NSString stringWithFormat:@"%@ %@",[f stringFromDate:NSDate.date],label(preset)];
+    Text base=[NSString stringWithFormat:@"%@ %@ %@ LUFS %@",[f stringFromDate:NSDate.date],label(preset),target==-14?@"-14":@"-17.5",format.uppercaseString];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
         NSError *err=nil;
@@ -56,7 +56,7 @@ struct Batch {
             mkdirs(folder);
         }else{
             require(preset>=0&&preset<3&&codecs()[format]&&(target==-14||target==-17.5),@"書き出し設定が不正です");
-            folder=allocate(req[@"destination"],preset);
+            folder=allocate(req[@"destination"],preset,target,format);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
                 Text stem=file.lastPathComponent.stringByDeletingPathExtension;

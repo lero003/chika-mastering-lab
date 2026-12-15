@@ -14,3 +14,4 @@ tests/check-studio.sh
 .venv/bin/python tests/delivery.py
 .venv/bin/python tests/standalone.py "dist/Chika Mastering Lab.app"
 .venv/bin/python tests/native_dsp.py
+.venv/bin/python tests/mp3_frames.py "dist/Chika Mastering Lab.app"

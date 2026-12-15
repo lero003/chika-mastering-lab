@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "${0:A:h}"
 app="dist/Chika Mastering Lab.app"
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+version=$(/usr/libexec/PlistBuddy -c 'Print :ChikaReleaseVersion' "$app/Contents/Info.plist")
 arch=$(lipo -archs "$app/Contents/MacOS/ChikaLab")
 [[ "$arch" == arm64 ]] || { echo 'Expected an arm64 build'; exit 1; }
 cmp LICENSE "$app/Contents/Resources/LICENSE.txt"

@@ -96,7 +96,7 @@ def export(paths,destination,preset,cancel=None,*,target=-17.5,hpf=False,fmt='al
         raise ValueError('曲と書き出し設定を確認してください')
     files=list(dict.fromkeys(Path(f).resolve() for f in paths))
     catalog=library_tags()
-    folder=allocate(Path(destination).resolve(),PRESETS[preset][0])
+    folder=allocate(Path(destination).resolve(),f"{PRESETS[preset][0]} {target:g} LUFS {fmt.upper()}")
     total=len(files)
     names=set()
     destinations=[]

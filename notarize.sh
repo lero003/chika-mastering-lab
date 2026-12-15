@@ -7,7 +7,7 @@ cd "${0:A:h}"
 fail() { print -u2 -r -- "$*"; exit 1; }
 mode="${1:-check}"
 case "$mode" in check|submit|resume) ;; *) fail 'Use ./notarize.sh check|submit|resume';; esac
-version=$(plutil -extract CFBundleShortVersionString raw "dist/Chika Mastering Lab.app/Contents/Info.plist")
+version=$(plutil -extract ChikaReleaseVersion raw "dist/Chika Mastering Lab.app/Contents/Info.plist")
 archive="ChikaMasteringLab-$version-macOS-arm64.zip"
 sources="ChikaMasteringLab-$version-CodecSources.zip"
 dir="$PWD/dist/release"

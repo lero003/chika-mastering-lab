@@ -12,7 +12,18 @@ import Foundation
         for title in ["01 夕方","02 朝"] {
             try fm.copyItem(at:fixture,to:album.appending(path:title+".wav"))
         }
-        let session=ExportSession(root:root)
+        let name="StudioCheck-"+UUID().uuidString
+        let defaults=UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        defaults.set("unknown",forKey:"exportCorrection")
+        defaults.set(47,forKey:"exportTarget")
+        defaults.set("other",forKey:"exportFormat")
+        let session=ExportSession(root:root,defaults:defaults)
+        precondition(session.isDefault)
+        var sample=JobEvent(kind:"saved",message:"-14.0 LUFS · -1.2 dBTP",reduction:0.099)
+        precondition(ExportSession.summary(sample)==sample.message)
+        sample.reduction=0.1
+        precondition(ExportSession.summary(sample)?.hasSuffix("GR 0.1 dB")==true)
         session.destination=dir
         session.load([dir,album])
         while session.scanning {try await Task.sleep(for:.milliseconds(50))}
@@ -28,15 +39,23 @@ import Foundation
             precondition(session.result!.lastPathComponent.contains(preset.name))
             precondition(fm.fileExists(atPath:session.written[selected]!.path))
             precondition(tryCheck(session.result!))
+            precondition(session.result!.lastPathComponent.contains("-17.5 LUFS ALAC"))
         }
         session.format="flac"
         session.highpass=true
         session.target = -14
+        let reopened=ExportSession(root:root,defaults:defaults)
+        precondition(reopened.setting == .maximum && reopened.highpass && reopened.format=="flac" && reopened.target == -14)
         session.selected=Set(session.files)
         session.start()
         while session.busy { try await Task.sleep(for:.milliseconds(100)) }
         precondition(session.written.count==2 && session.written.values.allSatisfy { $0.pathExtension=="flac" })
         precondition(session.belowTarget==2 && session.results.count==2 && session.progress==1)
+        precondition(session.results.values.allSatisfy { $0.contains("GR ") })
+        precondition(session.result!.lastPathComponent.contains("最高補正 -14 LUFS FLAC"))
+        session.restoreDefaults()
+        precondition(ExportSession(root:root,defaults:defaults).isDefault && session.destination==dir && session.selected.count==2)
+        print("PASS stored settings, defaults, GR threshold and output folder")
         session.load([dir])
         while session.scanning {try await Task.sleep(for:.milliseconds(50))}
         precondition(session.files.count==2)

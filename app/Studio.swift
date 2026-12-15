@@ -23,7 +23,15 @@ struct Studio: View {
                                 path:session.destination.path,action:session.chooseDestination)
                 }.disabled(session.busy)
                 VStack(alignment:.leading,spacing:11) {
-                    Text("補正の強さ").font(.headline)
+                    HStack {
+                        Text("補正の強さ").font(.headline)
+                        Spacer()
+                        Button("設定を初期値に戻す") { session.restoreDefaults() }
+                            .buttonStyle(.plain).font(.callout).foregroundStyle(mint)
+                            .disabled(session.busy || session.isDefault)
+                            .opacity(session.isDefault ? 0.45 : 1)
+                            .help("補正・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
+                    }
                     HStack(spacing:10) {
                         ForEach(Correction.allCases) { style in
                             PresetButton(style:style,selected:session.setting==style) {
@@ -88,7 +96,7 @@ struct Studio: View {
                                 .opacity(session.locked || session.selected.isEmpty ? 0.42 : 1)
                         }
                     }
-                    Text(session.result?.lastPathComponent ?? "日時と補正名の付いた新しいフォルダに保存します。")
+                    Text(session.result?.lastPathComponent ?? "日時・補正名・目標音量・形式の付いた新しいフォルダに保存します。")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth:.infinity)
                 }
             }.padding(.horizontal,30).padding(.vertical,24).frame(maxWidth:.infinity)
@@ -232,9 +240,12 @@ private struct QueueRow: View {
                 VStack(alignment:.leading,spacing:4) {
                     Text(url.deletingPathExtension().lastPathComponent).lineLimit(1).truncationMode(.middle)
                     Text(session.results[url] ?? (url.deletingLastPathComponent().lastPathComponent+"   ·   "+url.pathExtension.uppercased()))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .lineLimit(session.results[url] == nil ? 1 : 2).minimumScaleFactor(0.9)
+                        .truncationMode(.middle)
                 }.padding(.leading,4).frame(maxWidth:.infinity,alignment:.leading)
-            }.toggleStyle(.checkbox).tint(mint).disabled(session.busy).help(url.path)
+            }.toggleStyle(.checkbox).tint(mint).disabled(session.busy)
+                .help(session.results[url].map { $0 + "\nGR はリミッターがピークを抑えた最大量です。0.1 dB 以上のときに表示します。" } ?? url.path)
             if let saved=session.written[url] {
                 Button { NSWorkspace.shared.activateFileViewerSelecting([saved]) } label: {
                     Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
@@ -244,7 +255,7 @@ private struct QueueRow: View {
             } else if session.active.contains(url) {
                 ProgressView().controlSize(.small)
             }
-        }.frame(height:43).padding(.horizontal,7)
+        }.frame(minHeight:43).padding(.horizontal,7)
             .background(mint.opacity(session.active.contains(url) ? 0.09 : 0),in:.rect(cornerRadius:7))
     }
 }
@@ -264,7 +275,7 @@ private struct DeliverySettings: View {
                 VStack(alignment:.leading,spacing:7) {
                     Text("出力形式").font(.headline)
                     Picker("出力形式",selection:$session.format) {
-                        ForEach(["alac","wav","flac","mp3"],id:\.self) { format in
+                        ForEach(ExportSession.formats,id:\.self) { format in
                             Text(format.uppercased()).tag(format)
                         }
                     }.pickerStyle(.segmented).labelsHidden()

@@ -1,10 +1,10 @@
-# Chika Mastering Lab 5.0.0 のリリース手順
+# Chika Mastering Lab 5.0.0 Beta 1 のリリース手順
 
-ビルド番号は 50002、識別子は `dev.hazakura.ChikaMasteringLab` です。配布候補は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg と LAME のライセンス表示とソースを同梱します。
+タグは `v5.0.0-beta.1`、ビルド番号は 50003、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg と LAME のライセンス表示とソースを同梱します。
 
 ## 配布候補を作る
 
-1. `git status --short --branch` と `git diff --check` を確認し、対象のコミットを記録します。
+1. `build.sh` の `ChikaReleaseVersion` と `CFBundleVersion`、テスト、README、リリース本文を照合します。`git status --short --branch` と `git diff --check` を確認し、対象のコミットを記録します。
 2. [README](README.md) に従って `./test.sh` を実行します。開発ビルドで `dist/` が更新されるため署名の前に行います。
 3. 手元の Developer ID Application 証明書の識別子を環境変数 `SIGN_IDENTITY` に設定し、次を実行します。証明書や秘密鍵をリポジトリに入れないでください。
 
@@ -57,4 +57,4 @@ spctl --assess --type execute --verbose=4 "$app"
 ```
 
 4. 開発環境のない別の Mac でも、ブラウザからダウンロードし、初回起動、音源の追加、A〜D の切り替え、4 形式の書き出しを確認します。
-5. README とリリース本文の公開状態、対象コミット、バージョン、動作確認環境を見直します。リポジトリの一般公開とリリースの公開は個別に行います。
+5. README とリリース本文の公開状態、対象コミット、バージョン、動作確認環境を見直します。ベータ版には GitHub の Pre-release を指定します。公開後はタグを動かさず、修正版には新しい版番号を使います。公開 URL からもう一度 ZIP を取得し、同じ検証を行います。

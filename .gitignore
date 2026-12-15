@@ -39,3 +39,7 @@ __pycache__/
 
 !/LICENSE
 !/notarize.sh
+
+!/docs/
+/docs/*
+!/docs/comparison.png
