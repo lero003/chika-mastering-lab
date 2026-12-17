@@ -20,9 +20,13 @@ int main(){
     for(float strength:{0.f,1.f,1.75f,2.5f}){
         auto y=f.render(x,env,strength);
         fwrite(y.data(),sizeof(float),y.size(),stdout);
-        double gain=6;
-        limit(y,gain,-1.2);
-        fwrite(y.data(),sizeof(float),y.size(),stdout);
+        auto envelope=peaks(y);
+        for(bool cd:{false,true}){
+            auto output=y;
+            double gain=cd?14:6;
+            limit(output,envelope,gain,-1.2,cd);
+            fwrite(output.data(),sizeof(float),output.size(),stdout);
+        }
     }
 }
 """
@@ -34,12 +38,14 @@ with tempfile.TemporaryDirectory() as tmp:
     x[48000]=.97
     x[12000:22000]*=.002
     raw=subprocess.check_output([binary],input=x.tobytes())
-    actual=np.frombuffer(raw,'<f4').reshape(4,2,-1,2)
+    actual=np.frombuffer(raw,'<f4').reshape(4,3,-1,2)
     x=highpass(x)
     env=controls(windows(x))
     for pair,strength in zip(actual,[0.,1.,1.75,2.5]):
         y=render(x,env,strength)
         limited,_,_=limit(y,6,-1.2)
-        error=np.max(np.abs(pair-[y,limited]))
+        loud,_,red=limit(y,14,-1.2,cd=True)
+        assert 7.99<red<=8.01
+        error=np.max(np.abs(pair-[y,limited,loud]))
         assert error<.00001,(strength,error)
         print('PASS Accelerate',strength,float(error))

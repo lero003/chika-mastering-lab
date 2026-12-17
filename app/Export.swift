@@ -55,6 +55,23 @@ struct SourceScan: Sendable {
 }
 
 @MainActor @Observable final class ExportSession {
+    enum Reference {
+        case none, measuring, measured(String, Double), failed(String)
+        var target: Double? {
+            if case let .measured(_,level)=self { return min(level,-8) }
+            return nil
+        }
+    }
+    static let cdTarget = -10.0
+    private(set) var reference = Reference.none
+    var measuring: Bool {
+        if case .measuring=reference { return true }
+        return false
+    }
+    var canExport: Bool {
+        if case .failed=reference { return false }
+        return !locked && !measuring && !selected.isEmpty
+    }
     let root: URL
     var source: [URL] = []
     var files: [URL] = []
@@ -63,12 +80,17 @@ struct SourceScan: Sendable {
     private let defaults: UserDefaults
     static let formats = ["alac","wav","flac","mp3"]
     var setting: Correction { didSet { defaults.set(setting.rawValue,forKey:"exportCorrection") } }
-    var target: Double { didSet { defaults.set(target,forKey:"exportTarget") } }
+    var target: Double {
+        didSet {
+            if target != Self.cdTarget { reference = .none }
+            defaults.set(target,forKey:"exportTarget")
+        }
+    }
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
     var isDefault: Bool { setting == .natural && target == -17.5 && !highpass && format == "alac" }
     func restoreDefaults() {
-        guard !busy else { return }
+        guard !busy,!measuring else { return }
         setting = .natural
         target = -17.5
         format = "alac"
@@ -111,7 +133,8 @@ struct SourceScan: Sendable {
         self.root=root
         self.defaults=defaults
         setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
-        target=defaults.double(forKey:"exportTarget") == -14 ? -14 : -17.5
+        let savedTarget=defaults.double(forKey:"exportTarget")
+        target=[-14,Self.cdTarget].contains(savedTarget) ? savedTarget : -17.5
         highpass=defaults.bool(forKey:"exportHighpass")
         let saved=defaults.string(forKey:"exportFormat") ?? ""
         format=Self.formats.contains(saved) ? saved : "alac"
@@ -194,8 +217,40 @@ struct SourceScan: Sendable {
             self.reset()
         }
     }
+    func chooseReference() {
+        let panel=NSOpenPanel()
+        panel.prompt="音量を測定"
+        panel.message="CDから取り込んだ曲など、音量の基準にするファイルを1曲選んでください。"
+        panel.allowedContentTypes=[.audio]+SourceScan.formats.compactMap { UTType(filenameExtension:$0) }
+        panel.begin { result in
+            if result == .OK,let url=panel.url { self.measureReference(url) }
+        }
+    }
+    func measureReference(_ file:URL) {
+        guard !busy,!measuring,target==Self.cdTarget else { return }
+        reset()
+        reference = .measuring
+        Task {
+            var result = Reference.failed("基準曲の音量を測定できません。")
+            do {
+                try await ImportJob(root:root).run([file.path],known:[],measureOnly:true) { event in
+                    if event.kind=="measured",let level=event.lufs {
+                        result = level >= -30 ? .measured(file.lastPathComponent,level) : .failed("−30 LUFS 以上の基準曲を選んでください。")
+                    } else if event.kind=="failed",let message=event.message {
+                        result = .failed(message)
+                    }
+                }
+            } catch { result = .failed(error.localizedDescription) }
+            if measuring { reference=result }
+        }
+    }
+    func clearReference() {
+        guard !busy,!measuring else { return }
+        reference = .none
+        reset()
+    }
     func start() {
-        guard !locked,!selected.isEmpty else { return }
+        guard canExport else { return }
         let list=files.filter { selected.contains($0) }
         guard !list.isEmpty else { return }
         reset()
@@ -217,7 +272,9 @@ struct SourceScan: Sendable {
             defer { self.busy=false;self.job=nil; self.current=nil; self.active=[] }
             var cancelled=false
             do {
-                try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,target:target,highpass:highpass,format:format) { event in
+                let goal=reference.target ?? target
+                try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,
+                                   target:target,highpass:highpass,format:format,referenceLUFS:reference.target) { event in
                     let n=event.index ?? 0
                     let original=list.indices.contains(n-1) ? list[n-1] : nil
                     self.progress=event.progress ?? self.progress
@@ -231,7 +288,7 @@ struct SourceScan: Sendable {
                         if let original,let file=event.key {
                             self.written[original]=URL(filePath:file)
                             self.results[original]=Self.summary(event)
-                            if let level=event.lufs,level<self.target-0.25 { self.belowTarget+=1 }
+                            if let level=event.lufs,level<goal-0.25 { self.belowTarget+=1 }
                         }
                     case "failed":
                         let info=event.message ?? "書き出せませんでした"

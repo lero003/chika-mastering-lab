@@ -20,7 +20,7 @@ print('PASS HPF',ratio,'linked limiter',gain,red)
 with tempfile.TemporaryDirectory(dir=ROOT/'.build') as tmp:
     out=Path(tmp)
     tone=np.repeat((.08*np.sin(t*2*np.pi*440)).astype('f')[:,None],2,axis=1)
-    for target in (-17.5,-14.):
+    for target in (-17.5,-14.,-10.):
         m,_,reduction,actual=deliver(tone,out/'tone.m4a',{},target=target)
         assert abs(m['lufs']-target)<=.11 and m['tp']<=-1 and reduction==0
         assert actual.shape==tone.shape

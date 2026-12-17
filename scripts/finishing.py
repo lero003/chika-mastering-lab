@@ -14,7 +14,15 @@ FORMATS = {
 }
 PCM = ['-f','f32le','-ar',str(RATE),'-ac','2','-i','pipe:0']
 BASE = ['ffmpeg','-nostdin','-v','error','-xerror']
-MAX_REDUCTION = 3.0
+TARGETS = (-17.5, -14., -10.)
+
+def resolve_target(target,reference_lufs):
+    if target not in TARGETS:
+        raise ValueError("書き出し設定が不正です")
+    if reference_lufs is None: return target
+    if target != -10 or not -30 <= reference_lufs <= -8:
+        raise ValueError("基準曲の音量が不正です")
+    return reference_lufs
 
 def measure_pcm(x):
     return meter(None, x)
@@ -37,20 +45,19 @@ def peak_envelope(y):
         result[i//block:i//block+len(grouped)]=grouped
     return result
 
-def limit(x, gain, ceiling):
-    # 5 ms lookahead, 60 ms hold/recovery. A large overshoot lowers the overall
-    # gain rather than applying more than MAX_REDUCTION of local compression.
-    peaks=20*np.log10(np.maximum(peak_envelope(x),1e-10))
-    gain=min(gain,ceiling+MAX_REDUCTION-float(peaks.max()))
+def limit(x, gain, ceiling, cd=False, peaks=None):
+    if peaks is None:
+        peaks=20*np.log10(np.maximum(peak_envelope(x),1e-10))
+    attack_ms,release_ms,decay_ms,cap=(3,12,24,8) if cd else (5,61,45,3)
+    gain=min(gain,ceiling+cap-float(peaks.max()))
     need=np.maximum(peaks+gain-ceiling,0)
-    # max over [i-63,i+6], smooth over the previous 4 ms. The required attenuation
-    # is held on both sides of the peak, including during linear interpolation.
-    hold=maximum_filter1d(need,70,origin=28,mode='nearest')
-    attack=uniform_filter1d(hold,5,origin=2,mode='nearest')
-    release=uniform_filter1d(hold,61,origin=30,mode='nearest')
+    # Hold over [i-release_ms-2,i+attack_ms+1], including interpolation.
+    width=release_ms+attack_ms+4
+    hold=maximum_filter1d(need,width,origin=release_ms+2-width//2,mode='nearest')
+    attack=uniform_filter1d(hold,attack_ms,origin=(attack_ms-1)//2,mode='nearest')
+    release=uniform_filter1d(hold,release_ms,origin=(release_ms-1)//2,mode='nearest')
     curve=np.maximum(attack,release)
-    # Smooth the recovery after a peak with a one-pole release follower.
-    decay=np.exp(-1/45)
+    decay=np.exp(-1/decay_ms)
     for i in range(1,len(curve)):
         curve[i]=max(curve[i],curve[i-1]*decay)
     y=np.empty_like(x)
@@ -62,8 +69,9 @@ def limit(x, gain, ceiling):
         y[i:end]=x[i:end]*np.exp((gain-gr[:,None])*(np.log(10)/20))
     return y,gain,float(curve.max())
 
-def finish(x,target=-17.5,fmt='alac'):
-    if target not in (-17.5,-14.) or fmt not in FORMATS:
+def finish(x,target=-17.5,fmt='alac',reference_lufs=None):
+    target=resolve_target(target,reference_lufs)
+    if fmt not in FORMATS:
         raise ValueError('書き出し設定が不正です')
     stats=measure_pcm(x)
     if stats['lufs']<=-70 or not np.isfinite(x).all():
@@ -72,8 +80,14 @@ def finish(x,target=-17.5,fmt='alac'):
     gain=target-stats['lufs']
     reduction=0.
     if stats['tp']+gain>ceiling:
-        y,gain,reduction=limit(x,gain,ceiling)
-        stats=measure_pcm(y)
+        cd=target>-14
+        peaks=20*np.log10(np.maximum(peak_envelope(x),1e-10))
+        for attempt in range(3):
+            y,gain,reduction=limit(x,gain,ceiling,cd,peaks)
+            stats=measure_pcm(y)
+            deficit=target-stats['lufs']
+            if not cd or attempt==2 or deficit<=.15 or reduction>=7.99: break
+            gain+=1.5*deficit
         trim=min(target-stats['lufs'],ceiling-stats['tp'])
         y*=np.float32(10**(trim/20))
         gain+=trim
@@ -93,8 +107,9 @@ def encode_audio(x,path,fmt,tags,artwork=None):
             args+=['-metadata',key+'='+str(value)]
     run(*args,*FORMATS[fmt][2],'-y',path,data=memoryview(np.ascontiguousarray(x,dtype='<f4')).cast('B'))
 
-def deliver(x,path,tags,artwork=None,target=-17.5,fmt='alac'):
-    y,gain,reduction=finish(x,target,fmt)
+def deliver(x,path,tags,artwork=None,target=-17.5,fmt='alac',reference_lufs=None):
+    y,gain,reduction=finish(x,target,fmt,reference_lufs)
+    target=resolve_target(target,reference_lufs)
     # Lossless delivery uses one final encode. MP3 synthesis can introduce new
     # peaks, so a retry always starts from PCM, never from an encoded file.
     for attempt in range(3 if fmt=='mp3' else 1):

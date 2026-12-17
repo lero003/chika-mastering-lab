@@ -11,8 +11,8 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
     assert info['CFBundleShortVersionString']=='5.0.0'
     bundle=moved/'Contents'
-    assert info['CFBundleVersion']=='50003'
-    assert info['ChikaReleaseVersion']=='5.0.0-beta.1'
+    assert info['CFBundleVersion']=='50004'
+    assert info['ChikaReleaseVersion']=='5.0.0-beta.2'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
@@ -50,6 +50,9 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
         reply=subprocess.check_output([tools/'ChikaEngine',req],env={'PATH':'','HOME':tmp},cwd=root,text=True,timeout=120)
         rows=[json.loads(line) for line in reply.splitlines()]
         assert rows[-1]['kind']=='done',rows
+        if opts.get('measureOnly'):
+            assert [r['kind'] for r in rows]==['measured','done'],rows
+            return rows
         progress=[r['progress'] for r in rows if 'progress' in r]
         assert progress==sorted(progress) and progress[-1]==1
         return rows
@@ -68,6 +71,27 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
             assert a['codec_name']==codec and int(a['sample_rate'])==48000 and a['channels']==2
             if fmt!='mp3': assert int(a.get('bits_per_raw_sample') or a['bits_per_sample'])==24
         print('PASS relocated',fmt,flush=True)
+        cd=invoke(paths=paths[:1],format=fmt,target=-10)
+        track=next(r for r in cd if r['kind']=='saved')
+        assert abs(track['lufs']+10)<.21 and track['peak']<=-1.1,track
+        assert f'-10 LUFS {fmt.upper()}' in Path(track['key']).parent.name
+    match=invoke(paths=paths[:1],target=-10,referenceLUFS=-11.7)
+    track=next(r for r in match if r['kind']=='saved')
+    assert abs(track['lufs']+11.7)<.11 and '-11.7 LUFS ALAC' in Path(track['key']).parent.name
+    measured=invoke(paths=[track['key']],measureOnly=True)[0]['lufs']
+    assert measured==track['lufs']
+    # Repeated transients require both limiting and loudness compensation.
+    beats=root/'beats.wav'
+    with wave.open(str(beats),'wb') as out:
+        out.setparams((2,2,48000,0,'NONE',''))
+        for k in range(3*48000):
+            sample=20000 if k%7200==3600 else int(5000*math.sin(2*math.pi*500*k/48000))
+            out.writeframesraw(struct.pack('<hh',sample,sample))
+    cd=invoke(paths=[str(beats)],target=-10,preset='natural',highpass=False)
+    limited=next(r for r in cd if r['kind']=='saved')
+    assert 3<limited['reduction']<=8 and limited['peak']<=-1.1 and abs(limited['lufs']+10)<=.2,limited
+    assert not (root/'Library').exists()
+    print('PASS CD targets in four formats and fractional reference level')
     rows=invoke(paths=[paths[0],paths[0]],destination='')
     assert [r['kind'] for r in rows if r['kind']!='progress']==['start','added','skip','done'],rows
     song=json.loads(next(root.glob('Library/*/song.json')).read_text())

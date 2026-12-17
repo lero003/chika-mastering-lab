@@ -19,9 +19,9 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>ChikaLab</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Chika.icns</string>
-<key>CFBundleVersion</key><string>50003</string>
+<key>CFBundleVersion</key><string>50004</string>
 <key>CFBundleShortVersionString</key><string>5.0.0</string>
-<key>ChikaReleaseVersion</key><string>5.0.0-beta.1</string>
+<key>ChikaReleaseVersion</key><string>5.0.0-beta.2</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 <key>NSHighResolutionCapable</key><true/>

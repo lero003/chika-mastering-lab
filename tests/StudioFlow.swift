@@ -53,7 +53,34 @@ import Foundation
         precondition(session.belowTarget==2 && session.results.count==2 && session.progress==1)
         precondition(session.results.values.allSatisfy { $0.contains("GR ") })
         precondition(session.result!.lastPathComponent.contains("最高補正 -14 LUFS FLAC"))
+        let reference=session.written[selected]!
+        session.target = -10
+        precondition(ExportSession(root:root,defaults:defaults).target == -10)
+        session.start()
+        while session.busy { try await Task.sleep(for:.milliseconds(100)) }
+        precondition(session.written.count==2 && session.belowTarget==2)
+        precondition(session.result!.lastPathComponent.contains("最高補正 -10 LUFS FLAC"))
+        precondition(session.results.values.allSatisfy { $0.contains("GR 8.0 dB") })
+        for _ in 0..<8 {
+            session.measureReference(dir.appending(path:"missing.wav"))
+            try await waitForReference(session)
+            precondition(!session.canExport)
+        }
+        session.clearReference()
+        precondition(session.canExport)
+        session.measureReference(reference)
+        precondition(!session.canExport)
+        try await waitForReference(session)
+        let goal=session.reference.target!
+        precondition(goal < -14 && session.canExport)
+        precondition(ExportSession(root:root,defaults:defaults).reference.target == nil)
+        session.start()
+        while session.busy { try await Task.sleep(for:.milliseconds(100)) }
+        precondition(session.result!.lastPathComponent.contains(String(format:"%g LUFS FLAC",goal)))
+        precondition(session.written.count==2 && session.belowTarget==0)
+        precondition(ExportSession.Reference.measured("loud",-6).target == -8)
         session.restoreDefaults()
+        precondition(session.reference.target==nil)
         precondition(ExportSession(root:root,defaults:defaults).isDefault && session.destination==dir && session.selected.count==2)
         print("PASS stored settings, defaults, GR threshold and output folder")
         session.load([dir])
@@ -64,6 +91,13 @@ import Foundation
         while session.busy {try await Task.sleep(for:.milliseconds(100))}
         precondition(session.written.isEmpty && session.result==nil)
         print("PASS selected source, each preset, destination, rescan, cancellation")
+    }
+    @MainActor static func waitForReference(_ session: ExportSession) async throws {
+        let deadline=ContinuousClock.now.advanced(by:.seconds(15))
+        while session.measuring {
+            precondition(ContinuousClock.now < deadline,"Reference measurement did not finish")
+            try await Task.sleep(for:.milliseconds(50))
+        }
     }
     static func tryCheck(_ directory: URL) -> Bool {
         let entries=try? FileManager.default.contentsOfDirectory(atPath:directory.path)

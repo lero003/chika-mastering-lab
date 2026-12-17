@@ -13,10 +13,13 @@ struct ImportJob: Sendable {
     let root: URL
     let request = FileManager.default.temporaryDirectory.appending(path:UUID().uuidString + ".json")
     var marker: URL { request.deletingPathExtension().appendingPathExtension("cancel") }
-    func run(_ paths: [String], known: [String], destination: URL? = nil, preset: String = "", target: Double = -17.5, highpass: Bool = false, format: String = "alac", publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
+    func run(_ paths: [String], known: [String], destination: URL? = nil, preset: String = "",
+             target: Double = -17.5, highpass: Bool = false, format: String = "alac",
+             measureOnly: Bool = false, referenceLUFS: Double? = nil,
+             publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
-        if destination == nil {
+        if destination == nil && !measureOnly {
             let scan=SourceScan.scan(paths.map { URL(filePath:$0) },root:root)
             for warning in scan.warnings {
                 await publish(JobEvent(kind:"failed",message:warning))
@@ -24,8 +27,9 @@ struct ImportJob: Sendable {
             let store=root.appending(path:"Library").standardizedFileURL.path+"/"
             files=scan.files.filter { !$0.standardizedFileURL.path.hasPrefix(store) }.map(\.path)
         } else { files=paths }
-        let payload: [String:Any] = ["root":root.path,"library":Storage.library.path,"paths":files,"known":known,
+        var payload: [String:Any] = ["root":root.path,"library":Storage.library.path,"paths":files,"known":known,"measureOnly":measureOnly,
             "destination":destination?.path ?? "","preset":preset,"target":target,"highpass":highpass,"format":format]
+        payload["referenceLUFS"]=referenceLUFS
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
             try? manager.removeItem(at:request)
@@ -42,6 +46,13 @@ struct ImportJob: Sendable {
         let channel = Pipe()
         worker.standardOutput = channel
         worker.standardError = FileHandle.nullDevice
+        // A short measurement may exit before the last event is consumed.
+        // Buffer its status before launch instead of blocking a Swift worker.
+        let (statuses,completion)=AsyncStream<Int32>.makeStream()
+        worker.terminationHandler = { process in
+            completion.yield(process.terminationStatus)
+            completion.finish()
+        }
         try worker.run()
         var ended = false
         for try await line in channel.fileHandleForReading.bytes.lines {
@@ -49,8 +60,9 @@ struct ImportJob: Sendable {
             await publish(event)
             if event.kind=="done" || event.kind=="stopped" { ended = true }
         }
-        worker.waitUntilExit()
-        guard ended, worker.terminationStatus==0 else {
+        var status=statuses.makeAsyncIterator()
+        let exitCode=await status.next()
+        guard ended, exitCode==0 else {
             throw NSError(domain:"Lab",code:1,userInfo:[NSLocalizedDescriptionKey:"解析を完了できません。アプリの状態と空き容量を確認してください。"])
         }
     }

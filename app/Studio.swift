@@ -10,7 +10,7 @@ struct Studio: View {
 
     var body: some View {
         HStack(spacing:0) {
-            VStack(alignment:.leading,spacing:19) {
+            VStack(alignment:.leading,spacing:15) {
                 HStack {
                     Text("マスタリング").font(.system(size:26,weight:.bold))
                     Spacer()
@@ -28,7 +28,7 @@ struct Studio: View {
                         Spacer()
                         Button("設定を初期値に戻す") { session.restoreDefaults() }
                             .buttonStyle(.plain).font(.callout).foregroundStyle(mint)
-                            .disabled(session.busy || session.isDefault)
+                            .disabled(session.busy || session.measuring || session.isDefault)
                             .opacity(session.isDefault ? 0.45 : 1)
                             .help("補正・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
                     }
@@ -92,8 +92,8 @@ struct Studio: View {
                                     .font(.system(size:16,weight:.semibold)).frame(maxWidth:.infinity).frame(height:48)
                                     .foregroundStyle(session.result == nil ? Color.black : Color.white)
                                     .background(session.result == nil ? mint : .white.opacity(0.09),in:.rect(cornerRadius:11))
-                            }.buttonStyle(.plain).disabled(session.locked || session.selected.isEmpty)
-                                .opacity(session.locked || session.selected.isEmpty ? 0.42 : 1)
+                            }.buttonStyle(.plain).disabled(!session.canExport)
+                                .opacity(session.canExport ? 1 : 0.42)
                         }
                     }
                     Text(session.result?.lastPathComponent ?? "日時・補正名・目標音量・形式の付いた新しいフォルダに保存します。")
@@ -144,7 +144,7 @@ private struct LocationRow: View {
                 Spacer(minLength:0)
                 Text("選択…").font(.headline).padding(.horizontal,14).padding(.vertical,8)
                     .background(.white.opacity(0.09),in:.rect(cornerRadius:8))
-            }.padding(.horizontal,16).frame(height:92)
+            }.padding(.horizontal,16).frame(minHeight:80,idealHeight:92,maxHeight:92)
                 .background(.white.opacity(hover ? 0.085 : 0.042),in:.rect(cornerRadius:13))
                 .overlay(RoundedRectangle(cornerRadius:13).stroke(hover ? mint.opacity(0.65) : .white.opacity(0.10)))
                 .contentShape(Rectangle())
@@ -266,11 +266,14 @@ private struct DeliverySettings: View {
         VStack(alignment:.leading,spacing:11) {
             HStack(spacing:18) {
                 VStack(alignment:.leading,spacing:7) {
-                    Text("目標ラウドネス").font(.headline)
+                    Text("目標ラウドネス（LUFS）").font(.headline)
                     Picker("目標ラウドネス",selection:$session.target) {
-                        Text("鑑賞用  −17.5 LUFS").tag(-17.5)
-                        Text("配信向け  −14 LUFS").tag(-14.0)
+                        Text("鑑賞用  −17.5").tag(-17.5)
+                        Text("配信向け  −14").tag(-14.0)
+                        Text("CD・車用  −"+String(format:"%g",abs(session.reference.target ?? ExportSession.cdTarget)))
+                            .tag(ExportSession.cdTarget)
                     }.pickerStyle(.segmented).labelsHidden()
+                        .disabled(session.measuring)
                 }
                 VStack(alignment:.leading,spacing:7) {
                     Text("出力形式").font(.headline)
@@ -280,6 +283,9 @@ private struct DeliverySettings: View {
                         }
                     }.pickerStyle(.segmented).labelsHidden()
                 }
+            }
+            if session.target==ExportSession.cdTarget {
+                ReferenceSettings(session:session)
             }
             HStack {
                 Toggle("30 Hz 以下を軽減",isOn:$session.highpass)
@@ -293,5 +299,34 @@ private struct DeliverySettings: View {
         .onChange(of:session.format) { session.reset() }
         .onChange(of:session.target) { session.reset() }
         .onChange(of:session.highpass) { session.reset() }
+    }
+}
+
+private struct ReferenceSettings: View {
+    let session: ExportSession
+    var body: some View {
+        HStack(spacing:10) {
+            Button("基準曲を選ぶ…",action:session.chooseReference)
+                .disabled(session.measuring)
+                .help("CDから取り込んだ曲の音量を測り、今回の目標にします。")
+            switch session.reference {
+            case .none:
+                Text("−10 LUFS は目安です。CDから取り込んだ曲の音量にも合わせられます。")
+                    .foregroundStyle(.secondary)
+            case .measuring:
+                ProgressView().controlSize(.small)
+                Text("基準曲の音量を測定中…")
+            case let .measured(name,level):
+                Text(name).lineLimit(1).truncationMode(.middle).help(name)
+                Text(String(format:"%.1f LUFS",level)+(level > -8 ? " → 目標 −8 LUFS" : ""))
+                    .monospacedDigit().foregroundStyle(mint).fixedSize()
+                Spacer(minLength:0)
+                Button("解除",action:session.clearReference)
+            case let .failed(message):
+                Text(message).foregroundStyle(.orange).lineLimit(2).help(message)
+                Spacer(minLength:0)
+                Button("−10 LUFS に戻す",action:session.clearReference)
+            }
+        }.font(.callout).controlSize(.small)
     }
 }

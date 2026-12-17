@@ -163,17 +163,21 @@ inline vector<float> peaks(const Audio& x){
     for(float& v:p) v=20*log10f(max(1.e-10f,v));
     return p;
 }
-inline double limit(Audio& x,double& gain,double ceiling){
-    auto p=peaks(x);
+// Reuse the original intersample peaks when refining a louder master.
+inline double limit(Audio& x,const vector<float>& p,double& gain,double ceiling,bool cd){
+    // A shorter hold lets the level recover between drum hits. Keep both
+    // channels linked and cover the peak on either side of interpolation.
+    const int attack=cd?3:5,release=cd?12:61;
+    const double decay=exp(-1./(cd?24:45));
     int n=int(p.size());
-    gain=min(gain,ceiling+3-*max_element(p.begin(),p.end()));
+    gain=min(gain,ceiling+(cd?8:3)-*max_element(p.begin(),p.end()));
     vector<float> hold(n),curve(n);
     for(int i=0;i<n;i++)
-        hold[i]=max(0.,*max_element(p.begin()+max(0,i-63),p.begin()+min(n,i+7))+gain-ceiling);
+        hold[i]=max(0.,*max_element(p.begin()+max(0,i-release-2),p.begin()+min(n,i+attack+2))+gain-ceiling);
     for(int i=0;i<n;i++){
         double a=0,r=0;
-        for(int j=0;j<=60;j++){double v=hold[max(0,i-j)]; r+=v; if(j<5) a+=v;}
-        curve[i]=max({a/5,r/61,i?curve[i-1]*exp(-1./45):0.});
+        for(int j=0;j<release;j++){double v=hold[max(0,i-j)]; r+=v; if(j<attack) a+=v;}
+        curve[i]=max({a/attack,r/release,i?curve[i-1]*decay:0.});
     }
     for(int i=0;i<n;i++){
         double slope=(curve[min(i+1,n-1)]-curve[i])/48;

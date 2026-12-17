@@ -113,6 +113,13 @@ inline Audio decode(Text path,double seconds){
     require(all_of(x.begin(),x.end(),[](float v){return isfinite(v);}),@"無効な音声サンプルがあります");
     return x;
 }
+inline double checkedDuration(Dict info,Dict audio){
+    int channels=[audio[@"channels"] intValue];
+    require(channels==1||channels==2,@"モノラルまたはステレオの音源を選んでください");
+    double duration=[(audio[@"duration"]?:info[@"format"][@"duration"]) doubleValue];
+    require(duration<=1800.1,@"30分以内の音源を選んでください");
+    return duration;
+}
 struct Source {
     Audio audio;
     NSMutableDictionary *tags;
@@ -121,9 +128,7 @@ struct Source {
     Source(Text path,Text work){
         Dict info=probe(path),a=stream(info);
         int channels=[a[@"channels"] intValue];
-        require(channels==1||channels==2,@"モノラルまたはステレオの音源を選んでください");
-        double duration=[(a[@"duration"]?:info[@"format"][@"duration"]) doubleValue];
-        require(duration<=1800.1,@"30分以内の音源を選んでください");
+        double duration=checkedDuration(info,a);
         description=[NSString stringWithFormat:@"%@  ·  %g kHz  ·  %@",[a[@"codec_name"] uppercaseString],[a[@"sample_rate"] doubleValue]/1000,channels==1?@"Mono":@"Stereo"];
         tags=[NSMutableDictionary dictionary];
         Dict original=info[@"format"][@"tags"];
@@ -203,8 +208,20 @@ inline Output deliver(Audio x,Text dest,Text fmt,Dict tags,Text art,double targe
     require(stats.lufs>-70,@"音量を測定できません");
     double gain=target-stats.lufs,reduction=0;
     if(stats.peak+gain>ceiling){
-        reduction=limit(x,gain,ceiling);
-        stats=measure(&x);
+        auto envelope=peaks(x);
+        const bool cd=target>-14;
+        Audio original;
+        if(cd) original=x;
+        for(int pass=0;;pass++){
+            reduction=limit(x,envelope,gain,ceiling,cd);
+            stats=measure(&x);
+            // Limiting can lower integrated loudness. Retry from untouched PCM
+            // without stacking gain reduction or relaxing the peak ceiling.
+            double deficit=target-stats.lufs;
+            if(!cd||pass==2||deficit<=.15||reduction>=7.99) break;
+            x=original;
+            gain+=1.5*deficit;
+        }
         double trim=min(target-stats.lufs,ceiling-stats.peak);
         scale(x,trim); gain+=trim;
     }else scale(x,gain);

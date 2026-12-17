@@ -28,7 +28,7 @@ inline Text allocate(Text parent,int preset,double target,Text format){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
-    Text base=[NSString stringWithFormat:@"%@ %@ %@ LUFS %@",[f stringFromDate:NSDate.date],label(preset),target==-14?@"-14":@"-17.5",format.uppercaseString];
+    Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
         NSError *err=nil;
@@ -55,7 +55,12 @@ struct Batch {
             folder=join(req[@"root"],@"Library");
             mkdirs(folder);
         }else{
-            require(preset>=0&&preset<3&&codecs()[format]&&(target==-14||target==-17.5),@"書き出し設定が不正です");
+            require(preset>=0&&preset<3&&codecs()[format]&&(target==-14||target==-17.5||target==-10),@"書き出し設定が不正です");
+            if(NSNumber *reference=req[@"referenceLUFS"]){
+                require(target==-10&&[reference isKindOfClass:NSNumber.class]&&
+                    reference.doubleValue>=-30&&reference.doubleValue<=-8,@"基準曲の音量が不正です");
+                target=reference.doubleValue;
+            }
             folder=allocate(req[@"destination"],preset,target,format);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
@@ -207,6 +212,19 @@ int main(int argc,char **argv){
             Dict request=parse([NSData dataWithContentsOfFile:file]);
             require([request isKindOfClass:NSDictionary.class]&&[request[@"paths"] isKindOfClass:NSArray.class]&&
                 [request[@"root"] isAbsolutePath],@"処理設定を読み取れません");
+            if([request[@"measureOnly"] boolValue]){
+                List paths=request[@"paths"];
+                require(paths.count==1,@"基準曲を1曲選んでください");
+                Text path=paths.firstObject;
+                Dict info=probe(path);
+                // Measure the decoded reference before any peak trim or mastering.
+                Audio samples=decode(path,checkedDuration(info,stream(info)));
+                Meter m=measure(&samples);
+                require(m.lufs>-70,@"基準曲の音量を測定できません");
+                emit(@{@"kind":@"measured",@"lufs":@(m.lufs)});
+                emit(@{@"kind":@"done"});
+                return 0;
+            }
             Batch batch(request,[file.stringByDeletingPathExtension stringByAppendingPathExtension:@"cancel"]);
             batch.run();
         }catch(const exception& e){
