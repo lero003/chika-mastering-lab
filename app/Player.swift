@@ -7,6 +7,37 @@ enum Storage {
     static let music = URL.musicDirectory.appending(path:"Chika Mastering Lab",directoryHint:.isDirectory)
 }
 
+enum DeHarsh: String, CaseIterable, Identifiable, Sendable {
+    case off, gentle, medium, strong, extreme
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .off: "OFF"
+        case .gentle: "弱"
+        case .medium: "中"
+        case .strong: "強"
+        case .extreme: "極"
+        }
+    }
+    var hint: String {
+        switch self {
+        case .off: "トゲ抜きなし（従来の音）"
+        case .gentle: "抜けと元気さを残す"
+        case .medium: "イヤホン常用の標準"
+        case .strong: "聴き疲れを最優先"
+        case .extreme: "最も強く抑える（こもり注意）"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .off: Color(red:0.68,green:0.73,blue:0.83)
+        case .gentle, .medium: Color(red:0.39,green:0.91,blue:0.73)
+        case .strong: Color(red:1,green:0.72,blue:0.42)
+        case .extreme: Color(red:1,green:0.56,blue:0.62)
+        }
+    }
+}
+
 struct Cue: Decodable, Identifiable, Sendable {
     let label: String
     let time: Double
@@ -27,9 +58,23 @@ struct Song: Decodable, Identifiable, Sendable {
     let wave: [Double]
     let cues: [Cue]
     let outputs: [Edition]
+    let deHarsh: String?
+    let comparison: String?
     var id: String { sha }
     var sources: [String] { [path] + outputs.map(\.path) }
     var matched: Double { ([lufs]+outputs.map(\.lufs)).min() ?? -17.5 }
+    var deHarshSetting: DeHarsh { DeHarsh(rawValue: deHarsh ?? "") ?? .off }
+    var comparesDeHarsh: Bool { comparison == "deharsh" }
+    var comparisonDescription: String {
+        if comparesDeHarsh { return "トゲ抜き 弱 → 中 → 強（補正の強さは自然で共通）" }
+        if deHarshSetting != .off { return "補正の強さ（トゲ抜き \(deHarshSetting.name) を共通適用）" }
+        return "補正の強さ（トゲ抜き OFF）"
+    }
+    func versionName(_ n: Int) -> String {
+        guard n > 0, n <= 3 else { return "原音" }
+        if comparesDeHarsh { return "トゲ抜き " + ["弱","中","強"][n-1] }
+        return ["自然補正","強め補正","最高補正"][n-1]
+    }
     func level(_ n: Int) -> Double { n == 0 ? lufs : outputs[n-1].lufs }
     func peak(_ n: Int) -> Double { n == 0 ? tp : outputs[n-1].tp }
 }

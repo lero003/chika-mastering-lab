@@ -9,10 +9,10 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     subprocess.run(['ditto',app,moved],check=True)
     subprocess.run(['codesign','--verify','--deep','--strict',moved],check=True)
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
-    assert info['CFBundleShortVersionString']=='5.0.0'
+    assert info['CFBundleShortVersionString']=='5.5.0'
     bundle=moved/'Contents'
-    assert info['CFBundleVersion']=='50004'
-    assert info['ChikaReleaseVersion']=='5.0.0-beta.2'
+    assert info['CFBundleVersion']=='55001'
+    assert info['ChikaReleaseVersion']=='5.5.0-beta.1'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()

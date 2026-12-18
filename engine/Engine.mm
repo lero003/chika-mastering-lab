@@ -1,4 +1,5 @@
 #include "Analysis.hpp"
+#include "DeHarsh.hpp"
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -10,7 +11,9 @@ inline void emit(Dict event){
     fwrite(data.bytes,1,data.length,stdout);
     puts(""); fflush(stdout);
 }
-inline Text label(int i){return @[@"自然補正",@"強め補正",@"最高補正"][i];}
+inline Text label(int i){return @[@"補正なし",@"自然補正",@"強め補正",@"最高補正"][i+1];}
+inline Text deHarshLabel(int i){return @[@"OFF",@"弱",@"中",@"強",@"極"][i];}
+inline Text deHarshCode(int i){return @[@"off",@"gentle",@"medium",@"strong",@"extreme"][i];}
 inline void mkdirs(Text path){
     require([fm() createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil],@"保存先を作成できません");
 }
@@ -24,11 +27,12 @@ struct Staging {
     }
     ~Staging(){[fm() removeItemAtPath:path error:nil];}
 };
-inline Text allocate(Text parent,int preset,double target,Text format){
+inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
-    Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString];
+    Text suffix=deHarsh>0?[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarsh)]:@"";
+    Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@%@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString,suffix];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
         NSError *err=nil;
@@ -40,28 +44,39 @@ inline Text allocate(Text parent,int preset,double target,Text format){
 struct Stopped {};
 struct Batch {
     Text marker,folder,format,library;
-    List paths,known;
-    int preset;
-    bool hpf,compare;
+    List paths;
+    int preset,deHarshPreset;
+    bool deHarshComparison;
+    bool hpf,compare,reprocess;
     double target;
     vector<double> fractions;
     NSMutableArray *names;
     mutex output;
-    Batch(Dict req,Text cancel):marker(cancel),format(req[@"format"]),library(req[@"library"]),paths(req[@"paths"]),known(req[@"known"]),
-        hpf([req[@"highpass"] boolValue]),compare(![req[@"destination"] length]),target([req[@"target"] doubleValue]),
+    Batch(Dict req,Text cancel):marker(cancel),format(req[@"format"]),library(req[@"library"]),paths(req[@"paths"]),
+        hpf([req[@"highpass"] boolValue]),compare(![req[@"destination"] length]),
+        reprocess([req[@"reprocess"] boolValue]),target([req[@"target"] doubleValue]),
         fractions(paths.count),names([NSMutableArray array]){
-        preset=int([@[@"natural",@"strong",@"maximum"] indexOfObject:req[@"preset"]]);
+        NSUInteger presetIndex=req[@"preset"]?[@[@"none",@"natural",@"strong",@"maximum"] indexOfObject:req[@"preset"]]:NSNotFound;
+        if(!compare) require(presetIndex!=NSNotFound,@"書き出し設定が不正です");
+        preset=presetIndex==NSNotFound?0:int(presetIndex)-1;
+        NSUInteger degree=[@[@"off",@"gentle",@"medium",@"strong",@"extreme"] indexOfObject:(req[@"deHarsh"]?:@"off")];
+        require(degree!=NSNotFound,@"書き出し設定が不正です");
+        deHarshPreset=int(degree);
+        id comparison=req[@"comparison"]?:@"correction";
+        require([comparison isKindOfClass:NSString.class]&&
+                [@[@"correction",@"deharsh"] containsObject:comparison],@"比較設定が不正です");
+        deHarshComparison=[comparison isEqual:@"deharsh"];
         if(compare){
             folder=join(req[@"root"],@"Library");
             mkdirs(folder);
         }else{
-            require(preset>=0&&preset<3&&codecs()[format]&&(target==-14||target==-17.5||target==-10),@"書き出し設定が不正です");
+            require(preset>=-1&&preset<3&&codecs()[format]&&(target==-14||target==-17.5||target==-10),@"書き出し設定が不正です");
             if(NSNumber *reference=req[@"referenceLUFS"]){
                 require(target==-10&&[reference isKindOfClass:NSNumber.class]&&
                     reference.doubleValue>=-30&&reference.doubleValue<=-8,@"基準曲の音量が不正です");
                 target=reference.doubleValue;
             }
-            folder=allocate(req[@"destination"],preset,target,format);
+            folder=allocate(req[@"destination"],preset,deHarshPreset,target,format);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
                 Text stem=file.lastPathComponent.stringByDeletingPathExtension;
@@ -99,7 +114,7 @@ struct Batch {
             Text value=[record[field] description];
             if(!s.originalTags[field]&&value.length&&![value isEqual:@"0"]) s.tags[field]=value;
         }
-        Text b=join(dir,@"B 自然補正.m4a");
+        Text b=join(dir,@"A.m4a");
         if(!s.originalTags[@"artist"]&&[fm() fileExistsAtPath:b]){
             try{
                 Text artist=probe(b)[@"format"][@"tags"][@"artist"];
@@ -116,11 +131,20 @@ struct Batch {
         restoreTags(s,paths[i]);
         report(i,.24,@"音質を調整中");
         if(hpf) highpass(s.audio);
-        Filter filter;
-        Audio audio=filter.render(s.audio,filter.controls(s.audio),1+.75*preset);
+        if(deHarshPreset){
+            Audio clean=deHarsh(s.audio,deHarshPreset);
+            s.audio.swap(clean);
+        }
+        Audio audio;
+        if(preset>=0){
+            Filter filter;
+            audio=filter.render(s.audio,filter.controls(s.audio),1+.75*preset);
+        }else audio=std::move(s.audio);
         Audio().swap(s.audio);
         report(i,.55,@"音量調整・書き出し・検証中");
-        s.tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",s.tags[@"album"],label(preset)];
+        Text variant=label(preset);
+        if(deHarshPreset) variant=[variant stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
+        s.tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",s.tags[@"album"],variant];
         Text dest=join(folder,names[i]),temp=join(tmp.path,names[i]);
         Output o=deliver(std::move(audio),temp,format,s.tags,s.cover,target);
         report(i,.97,@"保存中");
@@ -131,15 +155,53 @@ struct Batch {
     void importTrack(int i){
         Text path=paths[i];
         report(i,.01,@"読み込み中");
-        Text key=sha256(path),dest=join(folder,key),relative=join(@"Library",key);
-        if([known containsObject:key]||[fm() fileExistsAtPath:join(dest,@"song.json")]){
-            report(i,1,@"登録済み",@"skip",@{@"key":key}); return;
+        Text key,dest,relative;
+        Dict previous=nil;
+        if(reprocess){
+            Text parent=path.stringByDeletingLastPathComponent;
+            require([path.lastPathComponent isEqual:@"A.m4a"]&&parent.lastPathComponent.length==64,@"再処理する曲を確認できません");
+            key=parent.lastPathComponent;
+            dest=join(folder,key);
+            relative=join(@"Library",key);
+            Text expected=join(dest,@"A.m4a");
+            require([path.stringByStandardizingPath isEqual:expected.stringByStandardizingPath]&&
+                    [fm() fileExistsAtPath:expected],@"再処理する曲を確認できません");
+            previous=parse([NSData dataWithContentsOfFile:join(dest,@"song.json")]);
+            require([previous isKindOfClass:NSDictionary.class]&&[previous[@"sha"] isEqual:key],@"再処理する曲を確認できません");
+        }else{
+            key=sha256(path);
+            dest=join(folder,key);
+            relative=join(@"Library",key);
+            if([fm() fileExistsAtPath:join(dest,@"song.json")]){
+                report(i,1,@"登録済み",@"skip",@{@"key":key}); return;
+            }
         }
         Staging tmp(folder);
         Source s(path,tmp.path);
-        require([sha256(path) isEqual:key],@"読み込み中にファイルが変わりました");
+        if(!reprocess) require([sha256(path) isEqual:key],@"読み込み中にファイルが変わりました");
         Text original=join(tmp.path,@"A.m4a");
-        encode(s.audio,original,@"alac",s.tags,s.cover);
+        Text sourceInfo=s.description;
+        NSNumber *added=@(NSDate.date.timeIntervalSince1970);
+        if(reprocess){
+            require([fm() copyItemAtPath:join(dest,@"A.m4a") toPath:original error:nil],@"再処理する音源を準備できません");
+            for(Text field in @[@"title",@"album",@"track",@"artist"]){
+                id value=previous[field];
+                if(!value||[value isEqual:NSNull.null]) continue;
+                Text text=[value description];
+                if([field isEqual:@"track"]&&[text isEqual:@"0"]) continue;
+                s.tags[field]=text;
+            }
+            Text info=previous[@"sourceInfo"];
+            if([info isKindOfClass:NSString.class]&&info.length) sourceInfo=info;
+            NSNumber *prior=previous[@"added"];
+            if([prior isKindOfClass:NSNumber.class]) added=prior;
+            Text oldCover=join(dest,@"cover.jpg"),newCover=join(tmp.path,@"cover.jpg");
+            if([fm() fileExistsAtPath:newCover]) [fm() removeItemAtPath:newCover error:nil];
+            if([fm() fileExistsAtPath:oldCover]){
+                require([fm() copyItemAtPath:oldCover toPath:newCover error:nil],@"ジャケットを準備できません");
+                s.cover=newCover;
+            }else s.cover=nil;
+        }else encode(s.audio,original,@"alac",s.tags,s.cover);
         Meter m=measure(nullptr,original);
         require(m.lufs>-70,@"音量を測定できません");
         report(i,.2,@"試聴区間を抽出");
@@ -150,19 +212,48 @@ struct Batch {
         NSMutableDictionary *song=[m.record() mutableCopy];
         [song addEntriesFromDictionary:@{@"sha":key,@"title":s.tags[@"title"],@"album":s.tags[@"album"],
             @"track":@([s.tags[@"track"] integerValue]),@"path":join(relative,@"A.m4a"),
-            @"cover":s.cover?join(relative,@"cover.jpg"):@"",@"sourceInfo":s.description,
-            @"added":@(NSDate.date.timeIntervalSince1970),@"frames":@(s.audio.size()/2),
-            @"duration":@(double(s.audio.size())/(rate*2)),@"wave":before.waveform(),@"cues":cues,@"outputs":outputs}];
-        auto env=filter.controls(s.audio);
+            @"cover":s.cover?join(relative,@"cover.jpg"):@"",@"sourceInfo":sourceInfo,
+            @"added":added,@"frames":@(s.audio.size()/2),
+            @"duration":@(double(s.audio.size())/(rate*2)),@"wave":before.waveform(),@"cues":cues,@"outputs":outputs,
+            @"comparison":deHarshComparison?@"deharsh":@"correction",
+            @"deHarsh":deHarshComparison?@"off":deHarshCode(deHarshPreset)}];
         vector<Audio> signals;
+        signals.reserve(4);
         signals.push_back(std::move(s.audio));
         vector<double> levels{m.lufs};
+        Audio sharedClean;
+        vector<Row> sharedEnvelope;
+        if(!deHarshComparison){
+            if(deHarshPreset){
+                sharedClean=deHarsh(signals.front(),deHarshPreset);
+            }
+            sharedEnvelope=filter.controls(deHarshPreset?sharedClean:signals.front());
+        }
         for(int j=0;j<3;j++) @autoreleasepool {
-            report(i,.3+j*.2,label(j));
-            Text name=[NSString stringWithFormat:@"%c %@.m4a",'B'+j,label(j)];
+            const int degree=deHarshComparison?j+1:deHarshPreset;
+            const float tone=deHarshComparison?1.f:1.f+.75f*j;
+            Text variant=deHarshComparison?[@"トゲ抜き" stringByAppendingString:deHarshLabel(j+1)]:label(j);
+            report(i,.3+j*.2,variant);
+            Text name=[NSString stringWithFormat:@"%c %@.m4a",'B'+j,variant];
             NSMutableDictionary *tags=[s.tags mutableCopy];
-            tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",tags[@"album"],label(j)];
-            Output o=deliver(filter.render(signals.front(),env,1+j*.75),join(tmp.path,name),@"alac",tags,s.cover,-17.5);
+            Text tagged=variant;
+            if(!deHarshComparison&&deHarshPreset)
+                tagged=[tagged stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
+            tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",tags[@"album"],tagged];
+            Audio clean;
+            vector<Row> localEnvelope;
+            const Audio* input;
+            const vector<Row>* envelope;
+            if(deHarshComparison){
+                clean=deHarsh(signals.front(),degree);
+                input=&clean;
+                localEnvelope=filter.controls(*input);
+                envelope=&localEnvelope;
+            }else{
+                input=deHarshPreset?&sharedClean:&signals.front();
+                envelope=&sharedEnvelope;
+            }
+            Output o=deliver(filter.render(*input,*envelope,tone),join(tmp.path,name),@"alac",tags,s.cover,-17.5);
             Features after(o.samples,filter);
             auto change=[&](int pos){double p=before.upper(pos);return p>1e-13?db(after.upper(pos)/p)-o.gain:0.;};
             for(Dict cue in cues) [cue[@"delta"] addObject:@(change(int(round([cue[@"time"] doubleValue]*10))))];
@@ -176,7 +267,17 @@ struct Batch {
         snippets(tmp.path,relative,cues,signals,levels);
         require([json(song) writeToFile:join(tmp.path,@"song.json") atomically:YES],@"試聴情報を保存できません");
         report(i,.99,@"検証完了");
-        moveFile(tmp.path,dest);
+        if([fm() fileExistsAtPath:dest]){
+            Text backup=join(folder,[@".replacing-" stringByAppendingString:NSUUID.UUID.UUIDString]);
+            require([fm() moveItemAtPath:dest toPath:backup error:nil],@"保存先を置き換えできません");
+            try{
+                require([fm() moveItemAtPath:tmp.path toPath:dest error:nil],@"保存先に書き出せません");
+            }catch(...){
+                [fm() moveItemAtPath:backup toPath:dest error:nil];
+                throw;
+            }
+            [fm() removeItemAtPath:backup error:nil];
+        }else moveFile(tmp.path,dest);
         report(i,1,@"追加",@"added",@{@"key":key});
     }
     void run(){

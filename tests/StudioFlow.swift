@@ -16,9 +16,14 @@ import Foundation
         let defaults=UserDefaults(suiteName:name)!
         defer { defaults.removePersistentDomain(forName:name) }
         defaults.set("unknown",forKey:"exportCorrection")
+        defaults.set("unknown",forKey:"exportDeHarsh")
         defaults.set(47,forKey:"exportTarget")
         defaults.set("other",forKey:"exportFormat")
         let session=ExportSession(root:root,defaults:defaults)
+        precondition(session.isDefault)
+        session.deHarsh = .gentle
+        precondition(!session.isDefault)
+        session.deHarsh = .off
         precondition(session.isDefault)
         var sample=JobEvent(kind:"saved",message:"-14.0 LUFS · -1.2 dBTP",reduction:0.099)
         precondition(ExportSession.summary(sample)==sample.message)
@@ -41,11 +46,18 @@ import Foundation
             precondition(tryCheck(session.result!))
             precondition(session.result!.lastPathComponent.contains("-17.5 LUFS ALAC"))
         }
+        session.deHarsh = .medium
+        session.start()
+        while session.busy { try await Task.sleep(for:.milliseconds(100)) }
+        precondition(session.issues.isEmpty && session.written.count==1)
+        precondition(session.result!.lastPathComponent.contains("トゲ抜き中"))
+        precondition(session.written[selected]?.deletingLastPathComponent().lastPathComponent.contains("トゲ抜き中") == true)
         session.format="flac"
         session.highpass=true
         session.target = -14
         let reopened=ExportSession(root:root,defaults:defaults)
-        precondition(reopened.setting == .maximum && reopened.highpass && reopened.format=="flac" && reopened.target == -14)
+        precondition(reopened.setting == .maximum && reopened.deHarsh == .medium && reopened.highpass && reopened.format=="flac" && reopened.target == -14)
+        session.deHarsh = .off
         session.selected=Set(session.files)
         session.start()
         while session.busy { try await Task.sleep(for:.milliseconds(100)) }
@@ -81,6 +93,7 @@ import Foundation
         precondition(ExportSession.Reference.measured("loud",-6).target == -8)
         session.restoreDefaults()
         precondition(session.reference.target==nil)
+        precondition(session.deHarsh == .off)
         precondition(ExportSession(root:root,defaults:defaults).isDefault && session.destination==dir && session.selected.count==2)
         print("PASS stored settings, defaults, GR threshold and output folder")
         session.load([dir])

@@ -2,23 +2,56 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Correction: String, CaseIterable, Identifiable {
-    case natural, strong, maximum
+    case none, natural, strong, maximum
     var id: String { rawValue }
     var name: String {
-        switch self { case .natural: "自然補正"; case .strong: "強め補正"; case .maximum: "最高補正" }
+        switch self {
+        case .none: "補正なし"
+        case .natural: "自然補正"
+        case .strong: "強め補正"
+        case .maximum: "最高補正"
+        }
     }
     var caption: String {
         switch self {
+        case .none: "高域補正をしない"
         case .natural: "声の明るさを残す"
         case .strong: "耳に刺さる音を抑える"
         case .maximum: "高域を最も強く抑える"
         }
     }
+    func advice(deHarsh: DeHarsh) -> String {
+        switch self {
+        case .none:
+            deHarsh == .off
+                ? "高域補正・自動トゲ抜きを通さず、音量調整だけを行います。"
+                : "高域補正を通さず、自動トゲ抜き（\(deHarsh.name)）と音量調整だけを行います。"
+        case .maximum:
+            deHarsh == .extreme
+                ? "最高補正＋トゲ抜き「極」は高域を非常に強く抑えます。こもりを確認してください。"
+                : "最高補正は声やシンバルがこもって聴こえる場合があります。"
+        default:
+            "高音のざらつきが気になるときは、強め補正を試してください。"
+        }
+    }
     var tint: Color {
         switch self {
+        case .none: Color(red:0.68,green:0.73,blue:0.83)
         case .natural: Color(red:0.39,green:0.91,blue:0.73)
         case .strong: Color(red:1,green:0.72,blue:0.42)
         case .maximum: Color(red:1,green:0.56,blue:0.62)
+        }
+    }
+}
+
+enum ComparisonAxis: String, CaseIterable, Identifiable, Sendable {
+    case correction
+    case deHarsh = "deharsh"
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .correction: "補正の強さ"
+        case .deHarsh: "トゲ抜き"
         }
     }
 }
@@ -39,7 +72,7 @@ struct SourceScan: Sendable {
                 if details.isSymbolicLink == true { return }
                 if details.isDirectory == true {
                     if !top && (omitted.contains(url.standardizedFileURL.path) || url.pathExtension=="app" ||
-                        url.lastPathComponent.range(of:#"^\d{4}-\d{2}-\d{2} \d{6} (自然|強め|最高)補正"#,options:.regularExpression) != nil) { return }
+                        url.lastPathComponent.range(of:#"^\d{4}-\d{2}-\d{2} \d{6} ((自然|強め|最高)補正|補正なし)"#,options:.regularExpression) != nil) { return }
                     let contents=try fs.contentsOfDirectory(at:url,includingPropertiesForKeys:[.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles])
                     for item in contents.sorted(by:{$0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending}) {
                         walk(item,top:false)
@@ -80,6 +113,7 @@ struct SourceScan: Sendable {
     private let defaults: UserDefaults
     static let formats = ["alac","wav","flac","mp3"]
     var setting: Correction { didSet { defaults.set(setting.rawValue,forKey:"exportCorrection") } }
+    var deHarsh: DeHarsh { didSet { defaults.set(deHarsh.rawValue,forKey:"exportDeHarsh") } }
     var target: Double {
         didSet {
             if target != Self.cdTarget { reference = .none }
@@ -88,10 +122,11 @@ struct SourceScan: Sendable {
     }
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
-    var isDefault: Bool { setting == .natural && target == -17.5 && !highpass && format == "alac" }
+    var isDefault: Bool { setting == .natural && deHarsh == .off && target == -17.5 && !highpass && format == "alac" }
     func restoreDefaults() {
         guard !busy,!measuring else { return }
         setting = .natural
+        deHarsh = .off
         target = -17.5
         format = "alac"
         highpass = false
@@ -133,6 +168,7 @@ struct SourceScan: Sendable {
         self.root=root
         self.defaults=defaults
         setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
+        deHarsh=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarsh") ?? "") ?? .off
         let savedTarget=defaults.double(forKey:"exportTarget")
         target=[-14,Self.cdTarget].contains(savedTarget) ? savedTarget : -17.5
         highpass=defaults.bool(forKey:"exportHighpass")
@@ -273,7 +309,7 @@ struct SourceScan: Sendable {
             var cancelled=false
             do {
                 let goal=reference.target ?? target
-                try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,
+                try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,deHarsh:deHarsh.rawValue,
                                    target:target,highpass:highpass,format:format,referenceLUFS:reference.target) { event in
                     let n=event.index ?? 0
                     let original=list.indices.contains(n-1) ? list[n-1] : nil

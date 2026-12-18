@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 
 private let tones = [Color(red:0.69,green:0.78,blue:1),Color(red:0.39,green:0.91,blue:0.73),Color(red:1,green:0.72,blue:0.42),Correction.maximum.tint]
-private let names = ["原音","自然","強め","最高補正"]
 private let labels = ["A","B","C","D"]
 private func clock(_ value: Double) -> String { String(format:"%d:%02d",Int(value)/60,Int(value)%60) }
 private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
@@ -62,7 +61,7 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
             }
             CommandGroup(replacing:.newItem) {
                 Button(compare ? "試聴用の音源を追加…" : "インプット元を選択…") {
-                    if compare {queue.choose(player)} else {session.chooseSource()}
+                    if compare {queue.choose(player,deHarsh:session.deHarsh)} else {session.chooseSource()}
                 }.keyboardShortcut("o").disabled(queue.busy || session.busy)
             }
         }
@@ -70,17 +69,17 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
 
     private var comparison: some View {
             HStack(spacing:0) {
-                Library(player:player,queue:queue).frame(width:272)
+                Library(player:player,queue:queue,session:session).frame(width:272)
                 Divider()
                 if let song = player.song {
-                    Desk(player:player,song:song)
+                    Desk(player:player,song:song,queue:queue,session:session)
                 } else {
                     ContentUnavailableView {
                         Label("音源をここにドロップ",systemImage:"waveform.badge.plus")
                     } description: {
-                        Text("高域や音の密度から聴き比べる区間を選び、原音と補正3種を順番に収録します。")
+                        Text("高域や音の密度から聴き比べる区間を選び、原音と3段階の比較版を順番に収録します。")
                     } actions: {
-                        Button("音源を追加") { queue.choose(player) }.disabled(queue.busy)
+                        Button("音源を追加") { queue.choose(player,deHarsh:session.deHarsh) }.disabled(queue.busy)
                     }
                 }
             }
@@ -102,7 +101,7 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
             }
             .dropDestination(for:URL.self) { urls,_ in
                 guard !queue.busy,urls.contains(where: \.isFileURL) else { return false }
-                queue.start(urls,player)
+                queue.start(urls,player,deHarsh:session.deHarsh)
                 return true
             } isTargeted: { hover = $0 }
             .task {
@@ -153,6 +152,7 @@ private struct Status: View {
 private struct Library: View {
     let player: Player
     let queue: ImportQueue
+    @Bindable var session: ExportSession
     @State private var query = ""
     @State private var mode = 0
     var filtered: [Song] {
@@ -170,13 +170,31 @@ private struct Library: View {
                     Spacer()
                     Text("04").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }.padding(.top,6)
-                Button { queue.choose(player) } label: {
+                Button { queue.choose(player,deHarsh:session.deHarsh) } label: {
                     Label("試聴用に追加",systemImage:"plus").font(.headline).foregroundStyle(Color.black)
                         .frame(maxWidth:.infinity).frame(height:36)
                         .background(tones[1],in:.rect(cornerRadius:9)).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(queue.busy).opacity(queue.busy ? 0.45 : 1).help("ファイル・フォルダを選択 ⌘O")
                 if !queue.status.isEmpty { Status(queue:queue,player:player) }
                 else { Text("曲やフォルダをドロップして自動解析").font(.caption).foregroundStyle(.secondary) }
+                VStack(alignment:.leading,spacing:6) {
+                    HStack(alignment:.firstTextBaseline) {
+                        Text("自動トゲ抜き").font(.caption.weight(.semibold))
+                        Spacer()
+                        Text(session.deHarsh.hint).font(.caption2)
+                            .foregroundStyle(session.deHarsh == .extreme ? DeHarsh.extreme.tint : .secondary)
+                            .lineLimit(1)
+                    }
+                    DeHarshPicker(selection:$session.deHarsh,compact:true)
+                    Text("B / C / D に共通適用（マスタリングと連動）")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }
+                .padding(10)
+                .background(.white.opacity(0.04),in:.rect(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).stroke(session.deHarsh == .off ? .white.opacity(0.08) : session.deHarsh.tint.opacity(0.35)))
+                .disabled(queue.busy || session.busy)
+                .onChange(of:session.deHarsh) { _, _ in session.reset() }
                 HStack {
                     Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                     TextField("曲名・アルバムを検索",text:$query).textFieldStyle(.plain)
@@ -249,7 +267,22 @@ private struct SongRow: View {
 private struct Desk: View {
     let player: Player
     let song: Song
+    let queue: ImportQueue
+    let session: ExportSession
     var tone: Color { tones[player.version] }
+    private var rebuildIsCurrent: Bool {
+        !song.comparesDeHarsh && song.deHarshSetting == session.deHarsh
+    }
+    private var songConditionLabel: String {
+        if song.comparesDeHarsh { return "旧比較 · トゲ抜き 弱→中→強" }
+        return song.deHarshSetting == .off ? "トゲ抜き OFF" : "B/C/D 共通 · トゲ抜き \(song.deHarshSetting.name)"
+    }
+    private var songConditionTint: Color {
+        song.comparesDeHarsh ? DeHarsh.strong.tint : song.deHarshSetting.tint
+    }
+    private var rebuildLabel: String {
+        rebuildIsCurrent ? "現在の設定で作成済み" : "トゲ抜き「\(session.deHarsh.name)」で作り直す"
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             HStack(spacing:16) {
@@ -264,7 +297,17 @@ private struct Desk: View {
                 VStack(alignment:.leading,spacing:5) {
                     Text(song.album).foregroundStyle(.secondary).lineLimit(1)
                     Text(song.title).font(.title.bold()).lineLimit(1).minimumScaleFactor(0.7)
-                    Text(song.sourceInfo.map { "入力  "+$0 } ?? "ALAC   /   48 kHz   /   24 bit   /   Stereo").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    HStack(spacing:8) {
+                        Text(song.sourceInfo.map { "入力  "+$0 } ?? "ALAC   /   48 kHz   /   24 bit   /   Stereo")
+                            .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                        Text(songConditionLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(song.deHarshSetting == .off && !song.comparesDeHarsh ? .secondary : songConditionTint)
+                            .padding(.horizontal,8).padding(.vertical,2)
+                            .background(songConditionTint.opacity(song.deHarshSetting == .off && !song.comparesDeHarsh ? 0.10 : 0.14),in:.capsule)
+                            .overlay(Capsule().stroke(songConditionTint.opacity(song.deHarshSetting == .off && !song.comparesDeHarsh ? 0.22 : 0.45)))
+                            .fixedSize()
+                    }
                 }
                 Spacer()
                 Button { player.reveal(song.sources[player.version]) } label: {
@@ -278,7 +321,8 @@ private struct Desk: View {
                         VStack(alignment:.leading,spacing:8) {
                             HStack {
                                 Text(labels[n]).font(.headline.monospaced()).foregroundStyle(tones[n])
-                                Text(names[n]).font(.headline)
+                                Text(song.versionName(n)).font(.headline)
+                                    .lineLimit(1).minimumScaleFactor(0.75)
                                 Spacer()
                                 if selected { Image(systemName:"checkmark.circle.fill").foregroundStyle(tones[n]) }
                             }
@@ -292,36 +336,39 @@ private struct Desk: View {
                 }
             }
             Timeline(player:player,song:song).disabled(!player.ready)
-            Divider()
-            HStack {
-                Label("自動サンプリング",systemImage:"waveform.badge.magnifyingglass").font(.headline)
-                Spacer()
-                Text(player.loopLength == 10 ? "選ぶと前後 10 秒をループ" : "曲全体をループ").font(.subheadline).foregroundStyle(.secondary)
-                Menu {
-                    ForEach(song.cues) { cue in
-                        Button(cue.label+"  ·  "+clock(cue.time)) { player.reveal(player.sampleFile(cue)) }
-                    }
-                } label: { Label("比較 WAV",systemImage:"folder") }
-                    .fixedSize().help("比較用WAVをFinderで表示")
-            }
-            HStack(spacing:10) {
-                ForEach(song.cues) { cue in
-                    let active = player.sampleIndex == song.cues.firstIndex { $0.id == cue.id }
-                    Button { player.setCue(cue) } label: {
-                        VStack(alignment:.leading,spacing:7) {
-                            Text(cue.label).font(.subheadline.weight(.medium)).lineLimit(1)
-                            HStack {
-                                Text(clock(cue.time)).font(.title3.monospacedDigit())
-                                Spacer()
-                                Image(systemName:active ? "repeat.circle.fill" : "repeat").font(.body)
-                            }.foregroundStyle(tone)
-                        }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
-                            .background(active ? tone.opacity(0.12) : Color.white.opacity(0.05),in:.rect(cornerRadius:9))
-                            .overlay(RoundedRectangle(cornerRadius:9).stroke(active ? tone.opacity(0.72) : .clear))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+            VStack(alignment:.leading,spacing:8) {
+                HStack(spacing:8) {
+                    Label("自動サンプリング",systemImage:"waveform.badge.magnifyingglass").font(.subheadline.weight(.semibold))
+                    Text(player.loopLength == 10 ? "前後 10 秒をループ" : "曲全体をループ")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
+                        ForEach(song.cues) { cue in
+                            Button(cue.label+"  ·  "+clock(cue.time)) { player.reveal(player.sampleFile(cue)) }
+                        }
+                    } label: { Label("比較 WAV",systemImage:"folder") }
+                        .fixedSize().help("比較用WAVをFinderで表示")
                 }
-            }.disabled(!player.ready)
+                HStack(spacing:8) {
+                    ForEach(song.cues) { cue in
+                        let active = player.sampleIndex == song.cues.firstIndex { $0.id == cue.id }
+                        Button { player.setCue(cue) } label: {
+                            HStack(spacing:6) {
+                                Image(systemName:active ? "repeat.circle.fill" : "repeat").font(.caption)
+                                Text(cue.label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                                Spacer(minLength:0)
+                                Text(clock(cue.time)).font(.caption.monospacedDigit().weight(.medium))
+                            }
+                            .foregroundStyle(active ? tone : Color.white.opacity(0.88))
+                            .padding(.horizontal,9)
+                            .frame(maxWidth:.infinity,minHeight:28,alignment:.leading)
+                            .background(active ? tone.opacity(0.14) : Color.white.opacity(0.055),in:.rect(cornerRadius:7))
+                            .overlay(RoundedRectangle(cornerRadius:7).stroke(active ? tone.opacity(0.72) : .clear))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }.disabled(!player.ready)
+            }
             if !player.error.isEmpty {
                 Text(player.error).foregroundStyle(.orange).textSelection(.enabled).lineLimit(2)
             } else if let index = player.sampleIndex, song.cues.indices.contains(index) {
@@ -342,7 +389,7 @@ private struct Desk: View {
                     Button("比較 WAV を表示") { player.reveal(player.sampleFile(cue)) }.buttonStyle(.link)
                 }.font(.caption).foregroundStyle(.secondary)
             } else {
-                Text(song.outputs.count == 3 ? "A → B → C → D の順で比較。試聴は鑑賞用・低域フィルターなしです。" : "旧形式の比較 WAV には A → B → C が収録されています。")
+                Text(song.outputs.count == 3 ? "A → B → C → D。\(song.comparisonDescription)。試聴は鑑賞用・低域フィルターなしです。" : "旧形式の比較 WAV には A → B → C が収録されています。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength:0)
@@ -353,6 +400,22 @@ private struct Desk: View {
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    queue.rebuild(song,player,deHarsh:session.deHarsh,comparison:.correction)
+                } label: {
+                    let activeTint = session.deHarsh == .off ? Color.white.opacity(0.9) : session.deHarsh.tint
+                    Label(rebuildLabel,systemImage:rebuildIsCurrent ? "checkmark" : "arrow.clockwise")
+                        .font(.callout.weight(rebuildIsCurrent ? .regular : .semibold))
+                        .padding(.horizontal,13).frame(height:28)
+                        .foregroundStyle(rebuildIsCurrent ? Color.secondary : activeTint)
+                        .background(rebuildIsCurrent ? Color.white.opacity(0.05) : session.deHarsh.tint.opacity(0.16),in:.rect(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).stroke(rebuildIsCurrent ? Color.white.opacity(0.10) : session.deHarsh.tint.opacity(0.75)))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .disabled(queue.busy || session.busy || rebuildIsCurrent)
+                    .opacity(rebuildIsCurrent ? 0.55 : 1)
+                    .help(rebuildIsCurrent ? "この曲は左の「自動トゲ抜き」設定（\(session.deHarsh.name)）と同じ条件で作成済みです。"
+                            : "この曲を「補正の強さ（自然・強め・最高）＋トゲ抜き \(session.deHarsh.name)」で作り直します。")
                 let chosen = player.picks[song.id] == player.version
                 Button { player.choose() } label: { Label(chosen ? "候補を解除" : "この版を候補に",systemImage:chosen ? "star.fill" : "star") }
                 .controlSize(.large)

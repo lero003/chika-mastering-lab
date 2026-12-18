@@ -14,12 +14,13 @@ struct ImportJob: Sendable {
     let request = FileManager.default.temporaryDirectory.appending(path:UUID().uuidString + ".json")
     var marker: URL { request.deletingPathExtension().appendingPathExtension("cancel") }
     func run(_ paths: [String], known: [String], destination: URL? = nil, preset: String = "",
-             target: Double = -17.5, highpass: Bool = false, format: String = "alac",
+             deHarsh: String = "off", comparison: String = "correction",
+             reprocess: Bool = false, target: Double = -17.5, highpass: Bool = false, format: String = "alac",
              measureOnly: Bool = false, referenceLUFS: Double? = nil,
              publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
-        if destination == nil && !measureOnly {
+        if destination == nil && !measureOnly && !reprocess {
             let scan=SourceScan.scan(paths.map { URL(filePath:$0) },root:root)
             for warning in scan.warnings {
                 await publish(JobEvent(kind:"failed",message:warning))
@@ -28,7 +29,8 @@ struct ImportJob: Sendable {
             files=scan.files.filter { !$0.standardizedFileURL.path.hasPrefix(store) }.map(\.path)
         } else { files=paths }
         var payload: [String:Any] = ["root":root.path,"library":Storage.library.path,"paths":files,"known":known,"measureOnly":measureOnly,
-            "destination":destination?.path ?? "","preset":preset,"target":target,"highpass":highpass,"format":format]
+            "destination":destination?.path ?? "","preset":preset,"deHarsh":deHarsh,"comparison":comparison,
+            "reprocess":reprocess,"target":target,"highpass":highpass,"format":format]
         payload["referenceLUFS"]=referenceLUFS
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
@@ -81,21 +83,22 @@ struct ImportJob: Sendable {
     private var stopped = false
     private var job: ImportJob?
 
-    func choose(_ player: Player) {
+    func choose(_ player: Player, deHarsh: DeHarsh = .off, comparison: ComparisonAxis = .correction) {
         guard !busy else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.prompt = "追加して解析"
-        panel.message = "曲やフォルダをまとめて選択できます。試聴用のコピーと補正3種、比較用WAVを作成します。"
+        panel.message = "曲やフォルダをまとめて選択できます。原音と3段階の比較用コピー、比較用WAVを作成します。"
         panel.allowedContentTypes = [.folder,.audio] + ["flac","opus","ogg","m4a","aifc","caf"].compactMap { UTType(filenameExtension:$0) }
         panel.begin { result in
-            if result == .OK { self.start(panel.urls,player) }
+            if result == .OK { self.start(panel.urls,player,deHarsh:deHarsh,comparison:comparison) }
         }
     }
 
-    func start(_ urls: [URL], _ player: Player) {
+    func start(_ urls: [URL], _ player: Player, deHarsh: DeHarsh = .off, comparison: ComparisonAxis = .correction,
+               reprocess: Bool = false, displayName: String? = nil) {
         let paths = urls.filter(\.isFileURL).map(\.path)
         guard !paths.isEmpty, !busy else { return }
         let task = ImportJob(root:player.root)
@@ -115,35 +118,51 @@ struct ImportJob: Sendable {
         Task {
             defer { self.busy = false; self.job = nil }
             do {
-                try await task.run(paths,known:known) { e in
+                try await task.run(paths,known:known,deHarsh:deHarsh.rawValue,comparison:comparison.rawValue,
+                                   reprocess:reprocess) { e in
                     switch e.kind {
                     case "start":
                         if e.total == 0 { self.issues.append("対応する音源が見つかりません。") }
                     case "progress":
-                        self.file = e.name ?? ""
+                        self.file = (reprocess ? displayName : nil) ?? e.name ?? ""
                         self.status = "\(e.index ?? 1) / \(e.total ?? 1) 曲　\(e.message ?? "")"
                         self.progress = e.progress ?? 0
                     case "added":
                         if let key = e.key {
                             do {
                                 let track = try player.readImport(key)
-                                player.songs.insert(track,at:0)
+                                let old=player.songs.first { $0.id == track.id }
+                                if let old, old.comparesDeHarsh != track.comparesDeHarsh ||
+                                   old.deHarshSetting != track.deHarshSetting,
+                                   let pick=player.picks[track.id], pick > 0 {
+                                    player.picks.removeValue(forKey:track.id)
+                                    UserDefaults.standard.set(player.picks,forKey:"picks")
+                                }
+                                if let index=player.songs.firstIndex(where:{$0.id==track.id}) {
+                                    player.songs[index]=track
+                                } else { player.songs.insert(track,at:0) }
                                 self.lastIDs.append(key)
                                 self.added += 1
-                                if player.song == nil { player.select(track) }
+                                if player.song == nil || player.song?.id == track.id { player.select(track) }
                             } catch { self.issues.append(error.localizedDescription) }
                         }
                     case "skip":
                         self.skipped += 1
                         if let id = e.key { self.lastIDs.append(id) }
-                    case "failed": self.issues.append((e.name ?? "")+"　"+(e.message ?? "読込エラー"))
+                    case "failed":
+                        let shown=(reprocess ? displayName : nil) ?? e.name ?? ""
+                        self.issues.append(shown+"　"+(e.message ?? "読込エラー"))
                     case "stopped": self.stopped = true
                     default: break
                     }
                 }
             } catch { issues.append(error.localizedDescription) }
             let prefix = stopped ? "中止  ·  " : ""
-            status = prefix+"追加 \(added) 曲" + (skipped > 0 ? "  ·  登録済み \(skipped) 曲" : "")
+            if reprocess {
+                status = prefix + (added > 0 ? "作り直し完了" : "作り直しできません")
+            } else {
+                status = prefix+"追加 \(added) 曲" + (skipped > 0 ? "  ·  登録済み \(skipped) 曲" : "")
+            }
             file = ""
             if player.song?.id==previous && !player.playing, let id=lastIDs.first,
                let song=player.songs.first(where:{$0.id==id}), song.id != previous {
@@ -151,6 +170,19 @@ struct ImportJob: Sendable {
             }
         }
     }
+
+    func rebuild(_ song: Song, _ player: Player, deHarsh: DeHarsh, comparison: ComparisonAxis) {
+        guard !busy else { return }
+        let source=player.root.appending(path:song.path)
+        guard song.id.count==64, song.path.hasPrefix("Library/"+song.id+"/"),
+              FileManager.default.fileExists(atPath:source.path) else {
+            status="再処理できません"
+            issues=["試聴用のコピーが見つかりません。元の音源を「試聴用に追加」から取り込み直してください。"]
+            return
+        }
+        start([source],player,deHarsh:deHarsh,comparison:comparison,reprocess:true,displayName:song.title)
+    }
+
     func cancel() {
         guard let job else { return }
         do { try Data().write(to:job.marker); stopping = true }

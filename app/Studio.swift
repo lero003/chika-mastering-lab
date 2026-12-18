@@ -10,27 +10,28 @@ struct Studio: View {
 
     var body: some View {
         HStack(spacing:0) {
-            VStack(alignment:.leading,spacing:15) {
+            VStack(alignment:.leading,spacing:11) {
                 HStack {
                     Text("マスタリング").font(.system(size:26,weight:.bold))
                     Spacer()
                     Label("原音を保持",systemImage:"lock").font(.subheadline).foregroundStyle(.secondary)
                 }
-                VStack(spacing:13) {
+                VStack(spacing:9) {
                     LocationRow(label:"インプット元",icon:"folder.badge.plus",title:session.sourceTitle,
                                 path:session.sourcePath,action:session.chooseSource)
                     LocationRow(label:"アウトプット先",icon:"square.and.arrow.down",title:session.destination.lastPathComponent,
                                 path:session.destination.path,action:session.chooseDestination)
                 }.disabled(session.busy)
-                VStack(alignment:.leading,spacing:11) {
-                    HStack {
+                VStack(alignment:.leading,spacing:8) {
+                    HStack(alignment:.firstTextBaseline) {
                         Text("補正の強さ").font(.headline)
+                        Text("全体の高域バランス").font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("設定を初期値に戻す") { session.restoreDefaults() }
                             .buttonStyle(.plain).font(.callout).foregroundStyle(mint)
                             .disabled(session.busy || session.measuring || session.isDefault)
                             .opacity(session.isDefault ? 0.45 : 1)
-                            .help("補正・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
+                            .help("補正・トゲ抜き・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
                     }
                     HStack(spacing:10) {
                         ForEach(Correction.allCases) { style in
@@ -40,9 +41,11 @@ struct Studio: View {
                             }
                         }
                     }.disabled(session.busy)
-                    Text(session.setting == .maximum ? "最高補正は声やシンバルがこもって聴こえる場合があります。" : "高音のざらつきが気になるときは、強め補正を試してください。")
+                    Text(session.setting.advice(deHarsh:session.deHarsh))
                         .font(.subheadline).foregroundStyle(session.setting == .maximum ? Correction.maximum.tint : .secondary)
                 }
+                HarshSetting(session:session).disabled(session.busy)
+                Divider().opacity(0.45)
                 DeliverySettings(session:session).disabled(session.busy)
                 Spacer(minLength:0)
                 VStack(alignment:.leading,spacing:12) {
@@ -99,7 +102,7 @@ struct Studio: View {
                     Text(session.result?.lastPathComponent ?? "日時・補正名・目標音量・形式の付いた新しいフォルダに保存します。")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth:.infinity)
                 }
-            }.padding(.horizontal,30).padding(.vertical,24).frame(maxWidth:.infinity)
+            }.padding(.horizontal,30).padding(.vertical,18).frame(maxWidth:.infinity)
             Divider()
             TrackQueue(session:session).frame(minWidth:300,idealWidth:340,maxWidth:365)
         }
@@ -144,7 +147,7 @@ private struct LocationRow: View {
                 Spacer(minLength:0)
                 Text("選択…").font(.headline).padding(.horizontal,14).padding(.vertical,8)
                     .background(.white.opacity(0.09),in:.rect(cornerRadius:8))
-            }.padding(.horizontal,16).frame(minHeight:80,idealHeight:92,maxHeight:92)
+            }.padding(.horizontal,16).frame(minHeight:74,idealHeight:80,maxHeight:80)
                 .background(.white.opacity(hover ? 0.085 : 0.042),in:.rect(cornerRadius:13))
                 .overlay(RoundedRectangle(cornerRadius:13).stroke(hover ? mint.opacity(0.65) : .white.opacity(0.10)))
                 .contentShape(Rectangle())
@@ -159,6 +162,7 @@ private struct PresetButton: View {
     let action: () -> Void
     private var heights: [CGFloat] {
         switch style {
+        case .none: [3,5,8,4,6,3,5,3]
         case .natural: [5,9,16,8,12,6,10,5]
         case .strong: [7,15,22,11,18,9,14,7]
         case .maximum: [9,18,28,15,25,12,21,10]
@@ -177,11 +181,62 @@ private struct PresetButton: View {
                 }.frame(height:29).accessibilityHidden(true)
                 Text(style.name).font(.system(size:16,weight:.semibold))
                 Text(style.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
-            }.padding(14).frame(maxWidth:.infinity,alignment:.leading)
+            }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
                 .background(style.tint.opacity(selected ? 0.11 : 0.025),in:.rect(cornerRadius:12))
                 .overlay(RoundedRectangle(cornerRadius:12).stroke(selected ? style.tint.opacity(0.9) : .white.opacity(0.10),lineWidth:selected ? 1.5 : 1))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct DeHarshPicker: View {
+    @Binding var selection: DeHarsh
+    var compact = false
+    var body: some View {
+        HStack(spacing:compact ? 3 : 4) {
+            ForEach(DeHarsh.allCases) { level in
+                let selected = selection == level
+                Button { selection = level } label: {
+                    Text(level.name)
+                        .font(compact ? .caption.weight(selected ? .bold : .medium) : .subheadline.weight(selected ? .bold : .medium))
+                        .frame(maxWidth:.infinity)
+                        .frame(height:compact ? 25 : 29)
+                        .foregroundStyle(selected ? (level == .off ? Color.white : level.tint) : Color.secondary)
+                        .background(selected ? level.tint.opacity(level == .off ? 0.22 : 0.16) : Color.clear, in:.rect(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).stroke(selected ? level.tint.opacity(level == .off ? 0.65 : 0.85) : .clear, lineWidth:1.2))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .help(level.hint)
+            }
+        }
+        .padding(3)
+        .background(.black.opacity(0.28), in:.rect(cornerRadius:9))
+        .overlay(RoundedRectangle(cornerRadius:9).stroke(.white.opacity(0.08)))
+    }
+}
+
+private struct HarshSetting: View {
+    @Bindable var session: ExportSession
+    var body: some View {
+        HStack(spacing:16) {
+            VStack(alignment:.leading,spacing:3) {
+                HStack(alignment:.firstTextBaseline,spacing:8) {
+                    Text("自動トゲ抜き").font(.headline)
+                    Text("サ行・シンバルの鋭い刺さり").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(session.deHarsh.hint)
+                    .font(.caption)
+                    .foregroundStyle(session.deHarsh == .extreme ? DeHarsh.extreme.tint : .secondary)
+            }
+            Spacer(minLength:8)
+            DeHarshPicker(selection:$session.deHarsh).frame(width:264)
+        }
+        .padding(.horizontal,14).padding(.vertical,10)
+        .background(.white.opacity(0.042),in:.rect(cornerRadius:12))
+        .overlay(RoundedRectangle(cornerRadius:12).stroke(session.deHarsh == .off ? .white.opacity(0.10) : session.deHarsh.tint.opacity(0.42)))
+        .onChange(of:session.deHarsh) { _, _ in session.reset() }
+        .help("超高域を穏やかに整え、刺さる高音のピークだけを自動で抑えます。OFF は従来の音と完全に同じです。")
     }
 }
 
