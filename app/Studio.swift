@@ -10,7 +10,7 @@ struct Studio: View {
 
     var body: some View {
         HStack(spacing:0) {
-            VStack(alignment:.leading,spacing:11) {
+            VStack(alignment:.leading,spacing:9) {
                 HStack {
                     Text("マスタリング").font(.system(size:26,weight:.bold))
                     Spacer()
@@ -21,7 +21,7 @@ struct Studio: View {
                                 path:session.sourcePath,action:session.chooseSource)
                     LocationRow(label:"アウトプット先",icon:"square.and.arrow.down",title:session.destination.lastPathComponent,
                                 path:session.destination.path,action:session.chooseDestination)
-                }.disabled(session.busy)
+                }.disabled(session.busy || session.addon.isDownloading)
                 VStack(alignment:.leading,spacing:8) {
                     HStack(alignment:.firstTextBaseline) {
                         Text("補正の強さ").font(.headline)
@@ -29,9 +29,9 @@ struct Studio: View {
                         Spacer()
                         Button("設定を初期値に戻す") { session.restoreDefaults() }
                             .buttonStyle(.plain).font(.callout).foregroundStyle(mint)
-                            .disabled(session.busy || session.measuring || session.isDefault)
+                            .disabled(session.busy || session.measuring || session.addon.isDownloading || session.isDefault)
                             .opacity(session.isDefault ? 0.45 : 1)
-                            .help("補正・トゲ抜き・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
+                            .help("補正・トゲ抜き・Apollo・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
                     }
                     HStack(spacing:10) {
                         ForEach(Correction.allCases) { style in
@@ -40,13 +40,14 @@ struct Studio: View {
                                 session.setting=style
                             }
                         }
-                    }.disabled(session.busy)
+                    }.disabled(session.busy || session.addon.isDownloading)
                     Text(session.setting.advice(deHarsh:session.deHarsh))
                         .font(.subheadline).foregroundStyle(session.setting == .maximum ? Correction.maximum.tint : .secondary)
                 }
-                HarshSetting(session:session).disabled(session.busy)
+                ApolloSettings(session:session)
+                HarshSetting(session:session).disabled(session.busy || session.addon.isDownloading)
                 Divider().opacity(0.45)
-                DeliverySettings(session:session).disabled(session.busy)
+                DeliverySettings(session:session).disabled(session.busy || session.addon.isDownloading)
                 Spacer(minLength:0)
                 VStack(alignment:.leading,spacing:12) {
                     if session.busy {
@@ -119,7 +120,7 @@ struct Studio: View {
         }
         .dropDestination(for:URL.self) { items,_ in
             let local=items.filter(\.isFileURL)
-            guard !session.busy,!local.isEmpty else { return false }
+            guard !session.busy,!session.addon.isDownloading,!local.isEmpty else { return false }
             session.load(local)
             return true
         } isTargeted: { hovering=$0 }
@@ -213,6 +214,101 @@ struct DeHarshPicker: View {
         .padding(3)
         .background(.black.opacity(0.28), in:.rect(cornerRadius:9))
         .overlay(RoundedRectangle(cornerRadius:9).stroke(.white.opacity(0.08)))
+    }
+}
+
+private struct ApolloSettings: View {
+    @Bindable var session: ExportSession
+    @State private var confirmingDelete=false
+    private let licenseURL=URL(string:"https://creativecommons.org/licenses/by-sa/4.0/")!
+    private let modelPageURL=URL(string:"https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/6cfb9fb92f11caa4c99665eff95f9ed44daad818/Apollo-GGUF")!
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Text("AI 帯域復元（Apollo）").font(.headline)
+                Text(session.addon.isInstalled
+                     ? "高域を AI で復元"
+                     : "未導入 — ボタンを押したときだけ Hugging Face から 66,398,592 バイト（約 63 MB）を取得")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82)
+                Spacer()
+                if session.addon.isInstalled {
+                    Text(session.apollo ? "ON" : "OFF")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(session.apollo ? mint : .secondary)
+                        .padding(.horizontal,7).padding(.vertical,2)
+                        .background((session.apollo ? mint : Color.secondary).opacity(0.14),in:.capsule)
+                }
+            }
+            phaseContent
+        }
+        .padding(.horizontal,14).padding(.vertical,10)
+        .background(.white.opacity(0.042),in:.rect(cornerRadius:12))
+        .overlay(RoundedRectangle(cornerRadius:12).stroke(session.apollo ? mint.opacity(0.42) : .white.opacity(0.10)))
+        .onChange(of:session.apollo) { _, _ in session.reset() }
+        .help("Apollo モデルで高域を補ってから、自動トゲ抜き・高域補正・音量調整へ進みます。OFF は従来の処理と完全に同じです。")
+        .confirmationDialog("Apollo アドオンを削除しますか？",isPresented:$confirmingDelete,titleVisibility:.visible) {
+            Button("削除",role:.destructive) { session.deleteApolloAddon() }
+            Button("キャンセル",role:.cancel) {}
+        } message: {
+            Text("ダウンロード済みの Apollo モデル（約 63 MB）を削除します。AI 帯域復元は OFF になります。あとで再ダウンロードできます。")
+        }
+    }
+
+    @ViewBuilder private var phaseContent: some View {
+        switch session.addon.phase {
+        case .missing:
+            installOffer(message:nil)
+        case .failed(let message):
+            installOffer(message:message)
+        case .downloading(let progress):
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:10) {
+                    ProgressView(value:progress).tint(mint).controlSize(.small)
+                    Text(progress,format:.percent.precision(.fractionLength(0))).monospacedDigit().frame(width:42,alignment:.trailing)
+                    Button("キャンセル") { session.addon.cancelDownload() }
+                        .buttonStyle(.link)
+                }
+                Text("Hugging Face からダウンロード中… 約 63 MB").font(.caption).foregroundStyle(.secondary)
+            }
+        case .installed(let bytes):
+            VStack(alignment:.leading,spacing:7) {
+                HStack(spacing:10) {
+                    Toggle("AI 帯域復元（Apollo）",isOn:$session.apollo)
+                        .labelsHidden().toggleStyle(.switch).tint(mint)
+                        .disabled(session.busy)
+                        .accessibilityLabel("AI 帯域復元（Apollo）を有効にする")
+                    Text(session.apollo ? "ON" : "OFF").font(.caption.weight(.semibold)).foregroundStyle(session.apollo ? mint : .secondary)
+                    Text("44.1 kHz で帯域を復元してから、トゲ抜き・高域補正へ")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                    Spacer(minLength:4)
+                    Text(ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    Button("アドオンを削除") { confirmingDelete=true }
+                        .buttonStyle(.link).font(.caption).disabled(session.busy)
+                }
+            }
+        }
+    }
+
+    private func installOffer(message:String?) -> some View {
+        VStack(alignment:.leading,spacing:6) {
+            if let message {
+                Label(message,systemImage:"exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).lineLimit(3)
+            }
+            HStack(spacing:10) {
+                Button { session.startApolloDownload() } label: {
+                    Label("導入する（約 63 MB）",systemImage:"arrow.down.circle.fill")
+                        .font(.callout.weight(.semibold)).foregroundStyle(Color.black)
+                        .padding(.horizontal,11).frame(height:30)
+                        .background(mint,in:.rect(cornerRadius:7))
+                }.buttonStyle(.plain).disabled(session.busy || session.scanning)
+                Spacer(minLength:4)
+                Link("JusperLee/Apollo",destination:modelPageURL)
+                Link("CC BY-SA 4.0",destination:licenseURL)
+            }.font(.caption)
+        }
     }
 }
 

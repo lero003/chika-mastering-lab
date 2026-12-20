@@ -16,7 +16,8 @@ struct ImportJob: Sendable {
     func run(_ paths: [String], known: [String], destination: URL? = nil, preset: String = "",
              deHarsh: String = "off", comparison: String = "correction",
              reprocess: Bool = false, target: Double = -17.5, highpass: Bool = false, format: String = "alac",
-             measureOnly: Bool = false, referenceLUFS: Double? = nil,
+             measureOnly: Bool = false, referenceLUFS: Double? = nil, apollo: Bool = false,
+             libraryRoot: URL? = nil,
              publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
@@ -28,10 +29,11 @@ struct ImportJob: Sendable {
             let store=root.appending(path:"Library").standardizedFileURL.path+"/"
             files=scan.files.filter { !$0.standardizedFileURL.path.hasPrefix(store) }.map(\.path)
         } else { files=paths }
-        var payload: [String:Any] = ["root":root.path,"library":Storage.library.path,"paths":files,"known":known,"measureOnly":measureOnly,
+        var payload: [String:Any] = ["root":root.path,"library":(libraryRoot ?? Storage.library).path,"paths":files,"known":known,"measureOnly":measureOnly,
             "destination":destination?.path ?? "","preset":preset,"deHarsh":deHarsh,"comparison":comparison,
             "reprocess":reprocess,"target":target,"highpass":highpass,"format":format]
         payload["referenceLUFS"]=referenceLUFS
+        payload["apollo"]=apollo
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
             try? manager.removeItem(at:request)
@@ -83,7 +85,7 @@ struct ImportJob: Sendable {
     private var stopped = false
     private var job: ImportJob?
 
-    func choose(_ player: Player, deHarsh: DeHarsh = .off, comparison: ComparisonAxis = .correction) {
+    func choose(_ player: Player, deHarsh: DeHarsh = .off, comparison: ComparisonAxis = .correction, apollo: Bool = false) {
         guard !busy else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -93,12 +95,12 @@ struct ImportJob: Sendable {
         panel.message = "曲やフォルダをまとめて選択できます。原音と3段階の比較用コピー、比較用WAVを作成します。"
         panel.allowedContentTypes = [.folder,.audio] + ["flac","opus","ogg","m4a","aifc","caf"].compactMap { UTType(filenameExtension:$0) }
         panel.begin { result in
-            if result == .OK { self.start(panel.urls,player,deHarsh:deHarsh,comparison:comparison) }
+            if result == .OK { self.start(panel.urls,player,deHarsh:deHarsh,comparison:comparison,apollo:apollo) }
         }
     }
 
     func start(_ urls: [URL], _ player: Player, deHarsh: DeHarsh = .off, comparison: ComparisonAxis = .correction,
-               reprocess: Bool = false, displayName: String? = nil) {
+               reprocess: Bool = false, displayName: String? = nil, apollo: Bool = false) {
         let paths = urls.filter(\.isFileURL).map(\.path)
         guard !paths.isEmpty, !busy else { return }
         let task = ImportJob(root:player.root)
@@ -119,7 +121,7 @@ struct ImportJob: Sendable {
             defer { self.busy = false; self.job = nil }
             do {
                 try await task.run(paths,known:known,deHarsh:deHarsh.rawValue,comparison:comparison.rawValue,
-                                   reprocess:reprocess) { e in
+                                   reprocess:reprocess,apollo:apollo,libraryRoot:player.root) { e in
                     switch e.kind {
                     case "start":
                         if e.total == 0 { self.issues.append("対応する音源が見つかりません。") }
@@ -133,7 +135,7 @@ struct ImportJob: Sendable {
                                 let track = try player.readImport(key)
                                 let old=player.songs.first { $0.id == track.id }
                                 if let old, old.comparesDeHarsh != track.comparesDeHarsh ||
-                                   old.deHarshSetting != track.deHarshSetting,
+                                   old.deHarshSetting != track.deHarshSetting || old.isApollo != track.isApollo,
                                    let pick=player.picks[track.id], pick > 0 {
                                     player.picks.removeValue(forKey:track.id)
                                     UserDefaults.standard.set(player.picks,forKey:"picks")
@@ -171,7 +173,7 @@ struct ImportJob: Sendable {
         }
     }
 
-    func rebuild(_ song: Song, _ player: Player, deHarsh: DeHarsh, comparison: ComparisonAxis) {
+    func rebuild(_ song: Song, _ player: Player, deHarsh: DeHarsh, comparison: ComparisonAxis, apollo: Bool = false) {
         guard !busy else { return }
         let source=player.root.appending(path:song.path)
         guard song.id.count==64, song.path.hasPrefix("Library/"+song.id+"/"),
@@ -180,7 +182,7 @@ struct ImportJob: Sendable {
             issues=["試聴用のコピーが見つかりません。元の音源を「試聴用に追加」から取り込み直してください。"]
             return
         }
-        start([source],player,deHarsh:deHarsh,comparison:comparison,reprocess:true,displayName:song.title)
+        start([source],player,deHarsh:deHarsh,comparison:comparison,reprocess:true,displayName:song.title,apollo:apollo)
     }
 
     func cancel() {

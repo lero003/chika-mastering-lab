@@ -26,6 +26,7 @@
 __pycache__/
 .DS_Store
 !/codecs.sh
+!/apollo.sh
 !/package.sh
 !/engine/
 /engine/*

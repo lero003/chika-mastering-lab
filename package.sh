@@ -22,7 +22,9 @@ ditto -x -k "$stage/files/$name.zip" "$stage/unpacked"
 codesign --verify --strict --deep "$stage/unpacked/Chika Mastering Lab.app"
 "$stage/unpacked/Chika Mastering Lab.app/Contents/MacOS/ffmpeg" -version > /dev/null
 mkdir "$stage/CodecSources"
-cp LICENSE codecs.sh THIRD_PARTY.md .build/codec-src/{ffmpeg-9.1.tar.xz,lame-4.1.tar.gz} "$stage/CodecSources/"
+cp LICENSE codecs.sh apollo.sh THIRD_PARTY.md \
+    .build/codec-src/{ffmpeg-9.1.tar.xz,lame-4.1.tar.gz} \
+    .build/apollo-src/audio.cpp-0.9.8-mr3-acemusic.tar.gz "$stage/CodecSources/"
 ditto -c -k --keepParent --norsrc --noextattr "$stage/CodecSources" "$stage/files/ChikaMasteringLab-$version-CodecSources.zip"
 (cd "$stage/files" && shasum -a 256 *.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 mkdir -p dist/release

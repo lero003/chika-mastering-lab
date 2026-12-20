@@ -1,4 +1,5 @@
 #include "Analysis.hpp"
+#include "Apollo.hpp"
 #include "DeHarsh.hpp"
 #include <atomic>
 #include <mutex>
@@ -6,6 +7,7 @@
 #include <signal.h>
 
 namespace chika {
+mutex apolloInferenceMutex;
 inline void emit(Dict event){
     NSData *data=json(event);
     fwrite(data.bytes,1,data.length,stdout);
@@ -27,11 +29,12 @@ struct Staging {
     }
     ~Staging(){[fm() removeItemAtPath:path error:nil];}
 };
-inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format){
+inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format,bool apollo){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
     Text suffix=deHarsh>0?[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarsh)]:@"";
+    if(apollo) suffix=[suffix stringByAppendingString:@"・帯域復元"];
     Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@%@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString,suffix];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
@@ -47,14 +50,14 @@ struct Batch {
     List paths;
     int preset,deHarshPreset;
     bool deHarshComparison;
-    bool hpf,compare,reprocess;
+    bool hpf,compare,reprocess,apollo;
     double target;
     vector<double> fractions;
     NSMutableArray *names;
     mutex output;
     Batch(Dict req,Text cancel):marker(cancel),format(req[@"format"]),library(req[@"library"]),paths(req[@"paths"]),
         hpf([req[@"highpass"] boolValue]),compare(![req[@"destination"] length]),
-        reprocess([req[@"reprocess"] boolValue]),target([req[@"target"] doubleValue]),
+        reprocess([req[@"reprocess"] boolValue]),apollo([req[@"apollo"] boolValue]),target([req[@"target"] doubleValue]),
         fractions(paths.count),names([NSMutableArray array]){
         NSUInteger presetIndex=req[@"preset"]?[@[@"none",@"natural",@"strong",@"maximum"] indexOfObject:req[@"preset"]]:NSNotFound;
         if(!compare) require(presetIndex!=NSNotFound,@"書き出し設定が不正です");
@@ -76,7 +79,7 @@ struct Batch {
                     reference.doubleValue>=-30&&reference.doubleValue<=-8,@"基準曲の音量が不正です");
                 target=reference.doubleValue;
             }
-            folder=allocate(req[@"destination"],preset,deHarshPreset,target,format);
+            folder=allocate(req[@"destination"],preset,deHarshPreset,target,format,apollo);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
                 Text stem=file.lastPathComponent.stringByDeletingPathExtension;
@@ -91,6 +94,8 @@ struct Batch {
                 [names addObject:[name stringByAppendingPathExtension:codecs()[format][0]]];
             }
         }
+        if(apollo) require(library.length>0&&[fm() fileExistsAtPath:join(library,@"Addons/Apollo/apollo-orig.gguf")],
+            @"AI 帯域復元（Apollo）のモデルが見つかりません。マスタリング画面の「AI 帯域復元（Apollo）」から導入してください。");
     }
     bool stopped(){return [fm() fileExistsAtPath:marker];}
     void report(int i,double f,Text msg,Text kind=@"progress",Dict extra=nil){
@@ -124,12 +129,57 @@ struct Batch {
         Text cover=join(dir,@"cover.jpg");
         if(!s.cover&&[fm() fileExistsAtPath:cover]) s.cover=cover;
     }
+    Audio restoreBandwidth(const Source& s,int i,Text work,double from,double to){
+        Text input=join(work,@"apollo-in-44k.wav"),output=join(work,@"apollo-out-44k.wav"),errors=join(work,@"apollo-stderr.log");
+        report(i,from,@"帯域復元の準備中");
+        runTool(@"ffmpeg",[baseArgs() arrayByAddingObjectsFromArray:@[
+            @"-protocol_whitelist",@"file",@"-i",paths[i],
+            @"-vn",@"-sn",@"-dn",@"-map",@"0:a:0",@"-map_metadata",@"-1",@"-map_chapters",@"-1",
+            @"-ar",@"44100",@"-c:a",@"pcm_f32le",input]]);
+        int runs=expectedApolloRuns(input);
+        report(i,from+.01,@"帯域を復元中（Apollo）");
+        unique_lock<mutex> inference(apolloInferenceMutex,defer_lock);
+        while(!inference.try_lock()){
+            if(stopped()) throw Stopped{};
+            usleep(50000);
+        }
+        if(stopped()) throw Stopped{};
+        report(i,from+.02,[NSString stringWithFormat:@"帯域を復元中（Apollo） 0 / %d チャンク",runs]);
+        Text directory=NSProcessInfo.processInfo.arguments.firstObject.stringByStandardizingPath.stringByDeletingLastPathComponent;
+        if(!directory.isAbsolutePath) directory=join(fm().currentDirectoryPath,directory);
+        List args=@[
+            @"--task",@"s2s",@"--family",@"apollo",@"--mode",@"offline",@"--backend",@"metal",
+            @"--model",join(library,@"Addons/Apollo/apollo-orig.gguf"),
+            @"--audio",input,@"--out",output,@"--out-format",@"float32",
+            @"--request-option",@"audio_chunk_duration_sec=6",
+            @"--request-option",@"audio_chunk_overlap_sec=1",
+            @"--request-option",@"edge_pad_duration_sec=1",
+            @"--log"];
+        int status=runApolloCli(join(directory,@"audiocpp_cli"),args,errors,[&]{return stopped();},[&](int done){
+            int clamped=min(done,runs);
+            double f=from+.02+(to-from-.02)*min(1.0,double(clamped)/runs);
+            report(i,f,[NSString stringWithFormat:@"帯域を復元中（Apollo） %d / %d チャンク",clamped,runs]);
+        });
+        if(status<0) throw Stopped{};
+        if(status!=0) throw runtime_error("AI 帯域復元（Apollo）に失敗しました。追加データと空き容量を確認してください。");
+        require([fm() fileExistsAtPath:output],@"AI 帯域復元（Apollo）の出力を作成できませんでした。");
+        inference.unlock();
+        if(stopped()) throw Stopped{};
+        report(i,to,@"帯域を復元中（Apollo）完了");
+        Audio restored=decode(output,double(s.audio.size())/(rate*2));
+        auto n=s.audio.size();
+        if(restored.size()<n) restored.resize(n,0);
+        else if(restored.size()>n) restored.resize(n);
+        for(Text file in @[input,output,errors]) [fm() removeItemAtPath:file error:nil];
+        return restored;
+    }
     void exportTrack(int i){
         Staging tmp(folder);
         report(i,.03,@"音源を読み込み中");
         Source s(paths[i],tmp.path);
         restoreTags(s,paths[i]);
-        report(i,.24,@"音質を調整中");
+        if(apollo) s.audio=restoreBandwidth(s,i,tmp.path,.04,.68);
+        report(i,apollo?.70:.24,@"音質を調整中");
         if(hpf) highpass(s.audio);
         if(deHarshPreset){
             Audio clean=deHarsh(s.audio,deHarshPreset);
@@ -141,9 +191,10 @@ struct Batch {
             audio=filter.render(s.audio,filter.controls(s.audio),1+.75*preset);
         }else audio=std::move(s.audio);
         Audio().swap(s.audio);
-        report(i,.55,@"音量調整・書き出し・検証中");
+        report(i,apollo?.84:.55,@"音量調整・書き出し・検証中");
         Text variant=label(preset);
         if(deHarshPreset) variant=[variant stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
+        if(apollo) variant=[variant stringByAppendingString:@"・帯域復元"];
         s.tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",s.tags[@"album"],variant];
         Text dest=join(folder,names[i]),temp=join(tmp.path,names[i]);
         Output o=deliver(std::move(audio),temp,format,s.tags,s.cover,target);
@@ -208,6 +259,8 @@ struct Batch {
         Filter filter;
         Features before(s.audio,filter);
         List cues=before.cues();
+        Audio restoredBase;
+        if(apollo) restoredBase=restoreBandwidth(s,i,tmp.path,.21,.70);
         NSMutableArray *outputs=[NSMutableArray array];
         NSMutableDictionary *song=[m.record() mutableCopy];
         [song addEntriesFromDictionary:@{@"sha":key,@"title":s.tags[@"title"],@"album":s.tags[@"album"],
@@ -216,41 +269,44 @@ struct Batch {
             @"added":added,@"frames":@(s.audio.size()/2),
             @"duration":@(double(s.audio.size())/(rate*2)),@"wave":before.waveform(),@"cues":cues,@"outputs":outputs,
             @"comparison":deHarshComparison?@"deharsh":@"correction",
-            @"deHarsh":deHarshComparison?@"off":deHarshCode(deHarshPreset)}];
+            @"deHarsh":deHarshComparison?@"off":deHarshCode(deHarshPreset),@"apollo":@(apollo)}];
         vector<Audio> signals;
         signals.reserve(4);
         signals.push_back(std::move(s.audio));
         vector<double> levels{m.lufs};
+        const Audio& base=apollo?restoredBase:signals.front();
         Audio sharedClean;
         vector<Row> sharedEnvelope;
         if(!deHarshComparison){
             if(deHarshPreset){
-                sharedClean=deHarsh(signals.front(),deHarshPreset);
+                sharedClean=deHarsh(base,deHarshPreset);
             }
-            sharedEnvelope=filter.controls(deHarshPreset?sharedClean:signals.front());
+            sharedEnvelope=filter.controls(deHarshPreset?sharedClean:base);
         }
+        const double variantStart=apollo?.72:.3,variantStep=apollo?.06:.2;
         for(int j=0;j<3;j++) @autoreleasepool {
             const int degree=deHarshComparison?j+1:deHarshPreset;
             const float tone=deHarshComparison?1.f:1.f+.75f*j;
             Text variant=deHarshComparison?[@"トゲ抜き" stringByAppendingString:deHarshLabel(j+1)]:label(j);
-            report(i,.3+j*.2,variant);
+            report(i,variantStart+j*variantStep,variant);
             Text name=[NSString stringWithFormat:@"%c %@.m4a",'B'+j,variant];
             NSMutableDictionary *tags=[s.tags mutableCopy];
             Text tagged=variant;
             if(!deHarshComparison&&deHarshPreset)
                 tagged=[tagged stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
+            if(apollo) tagged=[tagged stringByAppendingString:@"・帯域復元"];
             tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",tags[@"album"],tagged];
             Audio clean;
             vector<Row> localEnvelope;
             const Audio* input;
             const vector<Row>* envelope;
             if(deHarshComparison){
-                clean=deHarsh(signals.front(),degree);
+                clean=deHarsh(base,degree);
                 input=&clean;
                 localEnvelope=filter.controls(*input);
                 envelope=&localEnvelope;
             }else{
-                input=deHarshPreset?&sharedClean:&signals.front();
+                input=deHarshPreset?&sharedClean:&base;
                 envelope=&sharedEnvelope;
             }
             Output o=deliver(filter.render(*input,*envelope,tone),join(tmp.path,name),@"alac",tags,s.cover,-17.5);

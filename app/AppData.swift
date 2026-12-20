@@ -1,0 +1,200 @@
+import AppKit
+import SwiftUI
+
+private enum AppDataDeletion: String, Identifiable {
+    case library, addon, all
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .library: "試聴ライブラリを削除"
+        case .addon: "Apollo アドオンを削除"
+        case .all: "すべて削除"
+        }
+    }
+    var message: String {
+        switch self {
+        case .library: "試聴用コピー、比較 WAV、解析情報を削除します。取り込んだ元の音源は残ります。"
+        case .addon: "Apollo モデルを削除し、AI 帯域復元を OFF に戻します。"
+        case .all: "試聴ライブラリと Apollo アドオンを削除します。元の音源と書き出した作品は残ります。"
+        }
+    }
+}
+
+@MainActor
+struct AppDataManagerView: View {
+    let player: Player
+    @Bindable var session: ExportSession
+    let queue: ImportQueue
+    @Environment(\.dismiss) private var dismiss
+    @State private var libraryBytes: Int64?
+    @State private var addonBytes: Int64?
+    @State private var measuring = false
+    @State private var pending: AppDataDeletion?
+    @State private var status = ""
+
+    private var busy: Bool { queue.busy || session.busy || session.addon.isDownloading }
+    private var libraryURLs: [URL] {
+        [player.root.appending(path:"Library"), player.root.appending(path:"analysis")]
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack(alignment:.firstTextBaseline) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("アプリデータを管理").font(.title2.bold())
+                    Text("アプリをゴミ箱へ入れる前に、この Mac に残るデータを確認・削除できます。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            dataRow(
+                title:"試聴ライブラリ",
+                detail:"試聴用コピー・比較 WAV・解析情報",
+                bytes:libraryBytes,
+                present:{ reveal(libraryURLs) },
+                delete:{ pending = .library }
+            )
+            dataRow(
+                title:"Apollo アドオン",
+                detail:"AI 帯域復元モデル（\(format(session.addon.spec.byteCount))）",
+                bytes:addonBytes,
+                present:{ reveal([session.addon.folderURL]) },
+                delete:{ pending = .addon }
+            )
+            Divider()
+            HStack {
+                if measuring { ProgressView().controlSize(.small); Text("容量を計算中…").foregroundStyle(.secondary) }
+                else if !status.isEmpty { Text(status).foregroundStyle(.secondary).lineLimit(2) }
+                Spacer()
+                Button("すべて削除…", role:.destructive) { pending = .all }
+                    .disabled(busy)
+            }.font(.callout)
+            Text("削除しても元の音源と、書き出した作品（\(Storage.music.path)/output）は残ります。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+        .padding(24)
+        .frame(width:580)
+        .frame(minHeight:390)
+        .onAppear { refreshSizes() }
+        .onChange(of:session.addon.isInstalled) { _, _ in refreshSizes() }
+        .confirmationDialog(
+            "削除しますか？",
+            isPresented:Binding(get:{pending != nil},set:{ if !$0 { pending=nil } }),
+            titleVisibility:.visible,
+            presenting:pending
+        ) { kind in
+            Button(kind.title,role:.destructive) {
+                perform(kind)
+                pending = nil
+            }
+            Button("キャンセル",role:.cancel) { pending = nil }
+        } message: { kind in
+            Text(kind.message)
+        }
+    }
+
+    @ViewBuilder
+    private func dataRow(
+        title:String, detail:String, bytes:Int64?,
+        present:@escaping () -> Void, delete:@escaping () -> Void
+    ) -> some View {
+        HStack(spacing:12) {
+            VStack(alignment:.leading,spacing:4) {
+                Text(title).font(.headline)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment:.trailing,spacing:3) {
+                Text(bytes.map(format) ?? "—").font(.callout.monospacedDigit())
+                if bytes == 0 { Text("データなし").font(.caption2).foregroundStyle(.secondary) }
+            }
+            Button("Finder に表示",action:present).disabled(bytes == 0)
+            Button("削除…",role:.destructive,action:delete).disabled(bytes == 0 || busy)
+        }
+        .padding(12)
+        .background(.white.opacity(0.045),in:.rect(cornerRadius:10))
+    }
+
+    private func format(_ bytes:Int64) -> String {
+        ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+    }
+
+    private func reveal(_ urls:[URL]) {
+        let fm = FileManager.default
+        if let url = urls.first(where:{fm.fileExists(atPath:$0.path)}) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            status = "表示するデータがありません。"
+        }
+    }
+
+    private func refreshSizes() {
+        let library = libraryURLs
+        let addon = session.addon.folderURL
+        measuring = true
+        Task {
+            let measured = await Task.detached(priority:.utility) {
+                (directoryTotal(of:library), directoryTotal(of:[addon]))
+            }.value
+            libraryBytes = measured.0
+            addonBytes = measured.1
+            measuring = false
+        }
+    }
+
+    private func perform(_ kind:AppDataDeletion) {
+        guard !busy else { return }
+        do {
+            switch kind {
+            case .library:
+                try deleteLibrary()
+                status = "試聴ライブラリを削除しました。"
+            case .addon:
+                session.deleteApolloAddon()
+                status = session.addon.isInstalled ? "アドオンを削除できませんでした。" : "Apollo アドオンを削除しました。"
+            case .all:
+                try deleteLibrary()
+                session.deleteApolloAddon()
+                status = session.addon.isInstalled ? "試聴ライブラリは削除しましたが、アドオンを削除できませんでした。" : "試聴ライブラリと Apollo アドオンを削除しました。"
+            }
+        } catch {
+            status = "削除できませんでした: \(error.localizedDescription)"
+        }
+        pruneEmptyDataFolders()
+        refreshSizes()
+    }
+
+    private func pruneEmptyDataFolders() {
+        let fm = FileManager.default
+        let addons = session.addon.folderURL.deletingLastPathComponent()
+        for url in [addons, player.root] {
+            guard let items = try? fm.contentsOfDirectory(atPath: url.path), items.isEmpty else { continue }
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private func deleteLibrary() throws {
+        let fm = FileManager.default
+        if player.playing { player.toggle() }
+        player.clearLibrary()
+        for url in libraryURLs where fm.fileExists(atPath:url.path) {
+            try fm.removeItem(at:url)
+        }
+    }
+}
+
+private func directoryTotal(of urls:[URL]) -> Int64 {
+    let fm = FileManager.default
+    var total:Int64 = 0
+    for root in urls where fm.fileExists(atPath:root.path) {
+        guard let enumerator = fm.enumerator(at:root,includingPropertiesForKeys:[.fileSizeKey],options:[.skipsHiddenFiles]) else { continue }
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys:[.fileSizeKey])
+            total += Int64(values?.fileSize ?? 0)
+        }
+    }
+    return total
+}

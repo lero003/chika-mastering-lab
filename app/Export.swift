@@ -103,17 +103,19 @@ struct SourceScan: Sendable {
     }
     var canExport: Bool {
         if case .failed=reference { return false }
-        return !locked && !measuring && !selected.isEmpty
+        return !locked && !measuring && !selected.isEmpty && (!apollo || addon.isInstalled)
     }
     let root: URL
     var source: [URL] = []
     var files: [URL] = []
     var selected = Set<URL>()
     var destination: URL
-    private let defaults: UserDefaults
+    @ObservationIgnored private let defaults: UserDefaults
+    let addon: ApolloAddon
     static let formats = ["alac","wav","flac","mp3"]
     var setting: Correction { didSet { defaults.set(setting.rawValue,forKey:"exportCorrection") } }
     var deHarsh: DeHarsh { didSet { defaults.set(deHarsh.rawValue,forKey:"exportDeHarsh") } }
+    var apollo: Bool { didSet { defaults.set(apollo,forKey:"exportApollo") } }
     var target: Double {
         didSet {
             if target != Self.cdTarget { reference = .none }
@@ -122,11 +124,12 @@ struct SourceScan: Sendable {
     }
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
-    var isDefault: Bool { setting == .natural && deHarsh == .off && target == -17.5 && !highpass && format == "alac" }
+    var isDefault: Bool { setting == .natural && deHarsh == .off && !apollo && target == -17.5 && !highpass && format == "alac" }
     func restoreDefaults() {
-        guard !busy,!measuring else { return }
+        guard !busy,!measuring,!addon.isDownloading else { return }
         setting = .natural
         deHarsh = .off
+        apollo = false
         target = -17.5
         format = "alac"
         highpass = false
@@ -155,7 +158,7 @@ struct SourceScan: Sendable {
     private var scanTask: Task<SourceScan,Never>?
     private var generation=0
     private var started=false
-    var locked: Bool { busy || scanning }
+    var locked: Bool { busy || scanning || addon.isDownloading }
     var sourceTitle: String {
         if source.count==1 { return source[0].lastPathComponent }
         return source.isEmpty ? "曲またはフォルダを選択" : "\(source.count) 項目を選択"
@@ -164,11 +167,14 @@ struct SourceScan: Sendable {
         if source.count==1 { return source[0].path }
         return source.isEmpty ? "複数の曲やフォルダをドロップできます" : source.map(\.lastPathComponent).joined(separator:"  ·  ")
     }
-    init(root:URL=Storage.music, defaults:UserDefaults = .standard) {
+    init(root:URL=Storage.music, defaults:UserDefaults = .standard, addon:ApolloAddon? = nil) {
         self.root=root
         self.defaults=defaults
+        let resolvedAddon=addon ?? ApolloAddon()
+        self.addon=resolvedAddon
         setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
         deHarsh=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarsh") ?? "") ?? .off
+        apollo=resolvedAddon.isInstalled && defaults.bool(forKey:"exportApollo")
         let savedTarget=defaults.double(forKey:"exportTarget")
         target=[-14,Self.cdTarget].contains(savedTarget) ? savedTarget : -17.5
         highpass=defaults.bool(forKey:"exportHighpass")
@@ -226,7 +232,7 @@ struct SourceScan: Sendable {
         }
     }
     func chooseSource() {
-        guard !busy else { return }
+        guard !busy, !addon.isDownloading else { return }
         let panel=NSOpenPanel()
         panel.canChooseFiles=true
         panel.canChooseDirectories=true
@@ -238,7 +244,7 @@ struct SourceScan: Sendable {
         panel.begin { if $0 == .OK { self.load(panel.urls) } }
     }
     func chooseDestination() {
-        guard !busy else { return }
+        guard !busy, !addon.isDownloading else { return }
         let panel=NSOpenPanel()
         panel.canChooseFiles=false
         panel.canChooseDirectories=true
@@ -263,7 +269,7 @@ struct SourceScan: Sendable {
         }
     }
     func measureReference(_ file:URL) {
-        guard !busy,!measuring,target==Self.cdTarget else { return }
+        guard !busy,!measuring,!addon.isDownloading,target==Self.cdTarget else { return }
         reset()
         reference = .measuring
         Task {
@@ -281,7 +287,7 @@ struct SourceScan: Sendable {
         }
     }
     func clearReference() {
-        guard !busy,!measuring else { return }
+        guard !busy,!measuring,!addon.isDownloading else { return }
         reference = .none
         reset()
     }
@@ -310,7 +316,8 @@ struct SourceScan: Sendable {
             do {
                 let goal=reference.target ?? target
                 try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,deHarsh:deHarsh.rawValue,
-                                   target:target,highpass:highpass,format:format,referenceLUFS:reference.target) { event in
+                                   target:target,highpass:highpass,format:format,referenceLUFS:reference.target,apollo:apollo,
+                                   libraryRoot:addon.root) { event in
                     let n=event.index ?? 0
                     let original=list.indices.contains(n-1) ? list[n-1] : nil
                     self.progress=event.progress ?? self.progress
@@ -319,7 +326,11 @@ struct SourceScan: Sendable {
                     case "progress":
                         if let original { self.active.insert(original) }
                         if self.current == nil { self.current=original }
-                        self.phase="完了 \(self.written.count+self.failures.count) / \(list.count) 曲　処理中 \(self.active.count) 曲"
+                        if let message=event.message,message.hasPrefix("帯域") {
+                            self.phase=message
+                        } else {
+                            self.phase="完了 \(self.written.count+self.failures.count) / \(list.count) 曲　処理中 \(self.active.count) 曲"
+                        }
                     case "saved":
                         if let original,let file=event.key {
                             self.written[original]=URL(filePath:file)
@@ -348,5 +359,17 @@ struct SourceScan: Sendable {
         guard let job else { return }
         do { try Data().write(to:job.marker); stopping=true }
         catch { issues.append(error.localizedDescription) }
+    }
+
+    func startApolloDownload() {
+        guard !busy, !scanning, !measuring, !addon.isInstalled, !addon.isDownloading else { return }
+        addon.beginInstall()
+    }
+
+    func deleteApolloAddon() {
+        guard !busy, !addon.isDownloading else { return }
+        addon.delete()
+        if !addon.isInstalled { apollo = false }
+        reset()
     }
 }

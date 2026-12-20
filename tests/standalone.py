@@ -17,14 +17,19 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
     assert notices.startswith(license_text)
-    for term in [b'GNU LIBRARY GENERAL PUBLIC LICENSE', b'GNU LESSER GENERAL PUBLIC LICENSE', b'FFmpeg 9.1', b'LAME 4.1']:
+    for term in [b'GNU LIBRARY GENERAL PUBLIC LICENSE', b'GNU LESSER GENERAL PUBLIC LICENSE', b'FFmpeg 9.1', b'LAME 4.1',
+                 b'audio.cpp 0.9.8', b'JusperLee/Apollo', b'CC BY-SA 4.0']:
         assert term in notices,term
     tools=bundle/'MacOS'
+    assert (tools/'audiocpp_cli').is_file()
+    assert not (bundle/'Frameworks/libomp.dylib').exists(), 'unused libomp must not be bundled'
+    assert not list(moved.rglob('*.gguf')), 'Apollo model must not be bundled'
+    subprocess.run([tools/'audiocpp_cli','--version'],env={'PATH':''},check=True,capture_output=True,timeout=60)
     for path in moved.rglob('*'):
         assert not path.is_symlink()
         if not path.is_file(): continue
         assert path.suffix.lower() not in {'.m4a','.flac','.wav','.mp3','.py','.pyc','.json','.jpg','.png'}
-        assert all(t not in path.read_bytes() for t in (b'/Users/',b'/opt/homebrew/',b'/.venv/',b'/tmp/chika-codec.'))
+        assert all(t not in path.read_bytes() for t in (b'/Users/',b'/opt/homebrew/',b'/.venv/',b'/tmp/chika-codec.',b'/tmp/chika-apollo.'))
         if path.parent.name in ('Frameworks','MacOS'):
             libs=subprocess.check_output(['otool','-L',path],text=True).splitlines()[1:]
             assert all(s.strip().startswith(('/usr/lib/','/System/Library/','@executable_path/../Frameworks/','@rpath/')) for s in libs),libs

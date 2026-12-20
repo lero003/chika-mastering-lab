@@ -60,15 +60,18 @@ struct Song: Decodable, Identifiable, Sendable {
     let outputs: [Edition]
     let deHarsh: String?
     let comparison: String?
+    let apollo: Bool?
     var id: String { sha }
     var sources: [String] { [path] + outputs.map(\.path) }
     var matched: Double { ([lufs]+outputs.map(\.lufs)).min() ?? -17.5 }
     var deHarshSetting: DeHarsh { DeHarsh(rawValue: deHarsh ?? "") ?? .off }
     var comparesDeHarsh: Bool { comparison == "deharsh" }
+    var isApollo: Bool { apollo ?? false }
     var comparisonDescription: String {
-        if comparesDeHarsh { return "トゲ抜き 弱 → 中 → 強（補正の強さは自然で共通）" }
-        if deHarshSetting != .off { return "補正の強さ（トゲ抜き \(deHarshSetting.name) を共通適用）" }
-        return "補正の強さ（トゲ抜き OFF）"
+        let prefix=isApollo ? "Apollo 帯域復元＋" : ""
+        if comparesDeHarsh { return prefix+"トゲ抜き 弱 → 中 → 強（補正の強さは自然で共通）" }
+        if deHarshSetting != .off { return prefix+"補正の強さ（トゲ抜き \(deHarshSetting.name) を共通適用）" }
+        return prefix+"補正の強さ（トゲ抜き OFF）"
     }
     func versionName(_ n: Int) -> String {
         guard n > 0, n <= 3 else { return "原音" }
@@ -171,6 +174,25 @@ final class AudioSet: @unchecked Sendable {
         songs = imports+legacy.filter { !existing.contains($0.id) }
         let saved = UserDefaults.standard.string(forKey:"lastSong")
         if let first = songs.first(where:{$0.id==saved}) ?? songs.first { select(first) }
+    }
+
+    func clearLibrary() {
+        generation += 1
+        loader?.cancel()
+        engine?.stop()
+        engine = nil
+        audio = nil
+        playing = false
+        ready = false
+        songs = []
+        song = nil
+        sampleIndex = nil
+        loop = nil
+        time = 0
+        error = ""
+        picks = [:]
+        UserDefaults.standard.removeObject(forKey:"picks")
+        UserDefaults.standard.removeObject(forKey:"lastSong")
     }
 
     func setCue(_ cue: Cue) {

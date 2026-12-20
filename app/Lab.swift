@@ -7,10 +7,12 @@ private func clock(_ value: Double) -> String { String(format:"%d:%02d",Int(valu
 private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
 
 @main struct Lab: App {
+    @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
     @State private var player = Player()
     @State private var queue = ImportQueue()
     @State private var hover = false
     @State private var compare = false
+    @State private var showDataManager = false
     @State private var session = ExportSession()
     var body: some Scene {
         Window("Chika Mastering Lab", id:"main") {
@@ -30,20 +32,24 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
                     Picker("画面", selection:$compare) {
                         Text("マスタリング").tag(false)
                         Text("聴き比べ").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented).frame(width:252).disabled(queue.busy || session.busy)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width:252).disabled(queue.busy || session.busy || session.addon.isDownloading)
                 }.padding(.horizontal,24).frame(height:52)
                 Divider()
                 if compare { comparison }
                 else { Studio(session:session) }
             }
-            .frame(minWidth:1020,minHeight:740)
+            .frame(minWidth:1020,minHeight:820)
             .preferredColorScheme(.dark)
             .background(Color(red:0.084,green:0.092,blue:0.118))
             .onChange(of:compare) { _,showing in
                 if !showing && player.playing { player.toggle() }
             }
+            .onAppear { lifecycle.attach(queue:queue,session:session) }
+            .sheet(isPresented:$showDataManager) {
+                AppDataManagerView(player:player,session:session,queue:queue)
+            }
         }
-        .defaultSize(width:1130,height:795)
+        .defaultSize(width:1130,height:830)
         .commands {
             CommandGroup(after:.appInfo) {
                 Button("同梱ライブラリとライセンス") {
@@ -58,11 +64,14 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
                         NSWorkspace.shared.open(folder)
                     } catch { NSApp.presentError(error) }
                 }
+                Button("アプリデータを管理 / アンインストール前の削除…") {
+                    showDataManager = true
+                }
             }
             CommandGroup(replacing:.newItem) {
                 Button(compare ? "試聴用の音源を追加…" : "インプット元を選択…") {
-                    if compare {queue.choose(player,deHarsh:session.deHarsh)} else {session.chooseSource()}
-                }.keyboardShortcut("o").disabled(queue.busy || session.busy)
+                    if compare {queue.choose(player,deHarsh:session.deHarsh,apollo:session.apollo)} else {session.chooseSource()}
+                }.keyboardShortcut("o").disabled(queue.busy || session.busy || session.addon.isDownloading)
             }
         }
     }
@@ -79,7 +88,7 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
                     } description: {
                         Text("高域や音の密度から聴き比べる区間を選び、原音と3段階の比較版を順番に収録します。")
                     } actions: {
-                        Button("音源を追加") { queue.choose(player,deHarsh:session.deHarsh) }.disabled(queue.busy)
+                        Button("音源を追加") { queue.choose(player,deHarsh:session.deHarsh,apollo:session.apollo) }.disabled(queue.busy || session.addon.isDownloading)
                     }
                 }
             }
@@ -100,8 +109,8 @@ private func dec(_ value: Double) -> String { String(format:"%.1f",value) }
                 }
             }
             .dropDestination(for:URL.self) { urls,_ in
-                guard !queue.busy,urls.contains(where: \.isFileURL) else { return false }
-                queue.start(urls,player,deHarsh:session.deHarsh)
+                guard !queue.busy,!session.addon.isDownloading,urls.contains(where: \.isFileURL) else { return false }
+                queue.start(urls,player,deHarsh:session.deHarsh,apollo:session.apollo)
                 return true
             } isTargeted: { hover = $0 }
             .task {
@@ -170,11 +179,11 @@ private struct Library: View {
                     Spacer()
                     Text("04").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }.padding(.top,6)
-                Button { queue.choose(player,deHarsh:session.deHarsh) } label: {
+                Button { queue.choose(player,deHarsh:session.deHarsh,apollo:session.apollo) } label: {
                     Label("試聴用に追加",systemImage:"plus").font(.headline).foregroundStyle(Color.black)
                         .frame(maxWidth:.infinity).frame(height:36)
                         .background(tones[1],in:.rect(cornerRadius:9)).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(queue.busy).opacity(queue.busy ? 0.45 : 1).help("ファイル・フォルダを選択 ⌘O")
+                }.buttonStyle(.plain).disabled(queue.busy || session.addon.isDownloading).opacity(queue.busy ? 0.45 : 1).help("ファイル・フォルダを選択 ⌘O")
                 if !queue.status.isEmpty { Status(queue:queue,player:player) }
                 else { Text("曲やフォルダをドロップして自動解析").font(.caption).foregroundStyle(.secondary) }
                 VStack(alignment:.leading,spacing:6) {
@@ -193,8 +202,34 @@ private struct Library: View {
                 .padding(10)
                 .background(.white.opacity(0.04),in:.rect(cornerRadius:9))
                 .overlay(RoundedRectangle(cornerRadius:9).stroke(session.deHarsh == .off ? .white.opacity(0.08) : session.deHarsh.tint.opacity(0.35)))
-                .disabled(queue.busy || session.busy)
+                .disabled(queue.busy || session.busy || session.addon.isDownloading)
                 .onChange(of:session.deHarsh) { _, _ in session.reset() }
+                VStack(alignment:.leading,spacing:6) {
+                    HStack(alignment:.firstTextBaseline) {
+                        Text("AI 帯域復元（Apollo）").font(.caption.weight(.semibold))
+                        Spacer()
+                        Text(session.addon.isInstalled ? (session.apollo ? "ON" : "OFF") : "未導入")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(session.addon.isInstalled && session.apollo ? tones[1] : .secondary)
+                    }
+                    if session.addon.isInstalled {
+                        HStack(spacing:8) {
+                            Toggle("AI 帯域復元（Apollo）",isOn:$session.apollo)
+                                .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tones[1])
+                            Text(session.apollo ? "B / C / D に共通適用（マスタリングと連動）" : "原音 A のまま。B / C / D は Apollo なし")
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                    } else {
+                        Text("マスタリング画面の「AI 帯域復元（Apollo）」から導入できます。")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                .padding(10)
+                .background(.white.opacity(0.04),in:.rect(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).stroke(session.apollo ? tones[1].opacity(0.35) : .white.opacity(0.08)))
+                .disabled(queue.busy || session.busy || session.addon.isDownloading)
+                .onChange(of:session.apollo) { _, _ in session.reset() }
                 HStack {
                     Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                     TextField("曲名・アルバムを検索",text:$query).textFieldStyle(.plain)
@@ -271,17 +306,25 @@ private struct Desk: View {
     let session: ExportSession
     var tone: Color { tones[player.version] }
     private var rebuildIsCurrent: Bool {
-        !song.comparesDeHarsh && song.deHarshSetting == session.deHarsh
+        !song.comparesDeHarsh && song.deHarshSetting == session.deHarsh && song.isApollo == session.apollo
     }
     private var songConditionLabel: String {
-        if song.comparesDeHarsh { return "旧比較 · トゲ抜き 弱→中→強" }
-        return song.deHarshSetting == .off ? "トゲ抜き OFF" : "B/C/D 共通 · トゲ抜き \(song.deHarshSetting.name)"
+        let base = song.comparesDeHarsh
+            ? "旧比較 · トゲ抜き 弱→中→強"
+            : (song.deHarshSetting == .off ? "トゲ抜き OFF" : "B/C/D 共通 · トゲ抜き \(song.deHarshSetting.name)")
+        return song.isApollo ? base+"・帯域復元 ON" : base
     }
     private var songConditionTint: Color {
-        song.comparesDeHarsh ? DeHarsh.strong.tint : song.deHarshSetting.tint
+        if song.comparesDeHarsh { return DeHarsh.strong.tint }
+        if song.isApollo { return tones[1] }
+        return song.deHarshSetting.tint
+    }
+    private var songHasCondition: Bool {
+        song.comparesDeHarsh || song.isApollo || song.deHarshSetting != .off
     }
     private var rebuildLabel: String {
-        rebuildIsCurrent ? "現在の設定で作成済み" : "トゲ抜き「\(session.deHarsh.name)」で作り直す"
+        if rebuildIsCurrent { return "現在の設定で作成済み" }
+        return "トゲ抜き「\(session.deHarsh.name)」\(session.apollo ? "＋帯域復元" : "")で作り直す"
     }
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
@@ -302,10 +345,10 @@ private struct Desk: View {
                             .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                         Text(songConditionLabel)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(song.deHarshSetting == .off && !song.comparesDeHarsh ? .secondary : songConditionTint)
+                            .foregroundStyle(songHasCondition ? songConditionTint : .secondary)
                             .padding(.horizontal,8).padding(.vertical,2)
-                            .background(songConditionTint.opacity(song.deHarshSetting == .off && !song.comparesDeHarsh ? 0.10 : 0.14),in:.capsule)
-                            .overlay(Capsule().stroke(songConditionTint.opacity(song.deHarshSetting == .off && !song.comparesDeHarsh ? 0.22 : 0.45)))
+                            .background(songConditionTint.opacity(songHasCondition ? 0.14 : 0.10),in:.capsule)
+                            .overlay(Capsule().stroke(songConditionTint.opacity(songHasCondition ? 0.45 : 0.22)))
                             .fixedSize()
                     }
                 }
@@ -401,21 +444,21 @@ private struct Desk: View {
                 }
                 Spacer()
                 Button {
-                    queue.rebuild(song,player,deHarsh:session.deHarsh,comparison:.correction)
+                    queue.rebuild(song,player,deHarsh:session.deHarsh,comparison:.correction,apollo:session.apollo)
                 } label: {
-                    let activeTint = session.deHarsh == .off ? Color.white.opacity(0.9) : session.deHarsh.tint
+                    let activeTint = session.apollo ? tones[1] : (session.deHarsh == .off ? Color.white.opacity(0.9) : session.deHarsh.tint)
                     Label(rebuildLabel,systemImage:rebuildIsCurrent ? "checkmark" : "arrow.clockwise")
                         .font(.callout.weight(rebuildIsCurrent ? .regular : .semibold))
                         .padding(.horizontal,13).frame(height:28)
                         .foregroundStyle(rebuildIsCurrent ? Color.secondary : activeTint)
-                        .background(rebuildIsCurrent ? Color.white.opacity(0.05) : session.deHarsh.tint.opacity(0.16),in:.rect(cornerRadius:7))
-                        .overlay(RoundedRectangle(cornerRadius:7).stroke(rebuildIsCurrent ? Color.white.opacity(0.10) : session.deHarsh.tint.opacity(0.75)))
+                        .background(rebuildIsCurrent ? Color.white.opacity(0.05) : activeTint.opacity(0.16),in:.rect(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).stroke(rebuildIsCurrent ? Color.white.opacity(0.10) : activeTint.opacity(0.75)))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                    .disabled(queue.busy || session.busy || rebuildIsCurrent)
+                    .disabled(queue.busy || session.busy || session.addon.isDownloading || rebuildIsCurrent)
                     .opacity(rebuildIsCurrent ? 0.55 : 1)
-                    .help(rebuildIsCurrent ? "この曲は左の「自動トゲ抜き」設定（\(session.deHarsh.name)）と同じ条件で作成済みです。"
-                            : "この曲を「補正の強さ（自然・強め・最高）＋トゲ抜き \(session.deHarsh.name)」で作り直します。")
+                    .help(rebuildIsCurrent ? "この曲は左の「自動トゲ抜き」と「AI 帯域復元（Apollo）」の現在の設定と同じ条件で作成済みです。"
+                            : "この曲を「補正の強さ（自然・強め・最高）＋トゲ抜き \(session.deHarsh.name)\(session.apollo ? "＋AI 帯域復元" : "")」で作り直します。")
                 let chosen = player.picks[song.id] == player.version
                 Button { player.choose() } label: { Label(chosen ? "候補を解除" : "この版を候補に",systemImage:chosen ? "star.fill" : "star") }
                 .controlSize(.large)

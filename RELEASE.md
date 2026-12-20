@@ -1,6 +1,6 @@
 # Chika Mastering Lab 5.5.0 Beta 1 のリリース手順
 
-タグは `v5.5.0-beta.1`、ビルド番号は 55001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg と LAME のライセンス表示とソースを同梱します。
+タグは `v5.5.0-beta.1`、ビルド番号は 55001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg・LAME・audio.cpp のライセンス表示とソースを同梱します。Apollo モデル（CC BY-SA 4.0）は任意アドオンで、アプリには同梱しません。
 
 ## 配布候補を作る
 
@@ -15,7 +15,7 @@ SIGN_IDENTITY="${SIGN_IDENTITY:?Developer ID Application required}" ./build.sh
 (cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
 
-署名対象はアプリ本体、ヘルパー、同梱の動的ライブラリです。`package.sh` は Developer ID 署名、タイムスタンプ、Hardened Runtime を確認し、アプリの ZIP、コーデックのソース ZIP、SHA256SUMS を作ります。アップロードは行いません。
+署名対象はアプリ本体、ヘルパー、同梱の動的ライブラリです。Apollo 最小ランタイム `audiocpp_cli` も `--timestamp --options runtime` と `codesign --verify --deep --strict` の対象です。`package.sh` は Developer ID 署名、タイムスタンプ、Hardened Runtime を確認し、アプリの ZIP、コーデック／Apollo のソース ZIP、SHA256SUMS を作ります。CodecSources ZIP には `apollo.sh` と固定 audio.cpp タールも含まれます。アップロードは行いません。
 
 ## Apple 公証
 

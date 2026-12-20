@@ -10,6 +10,8 @@ xcrun swiftc -swift-version 6 -parse-as-library -O -import-objc-header app/Mixer
 tests/check-import.sh
 
 tests/check-studio.sh
+tests/check-apollo.sh
+.venv/bin/python tests/apollo_addon.py
 
 .venv/bin/python tests/delivery.py
 .venv/bin/python tests/standalone.py "dist/Chika Mastering Lab.app"
@@ -17,3 +19,4 @@ tests/check-studio.sh
 .venv/bin/python tests/deharsh.py
 .venv/bin/python tests/deharsh_integration.py "dist/Chika Mastering Lab.app"
 .venv/bin/python tests/mp3_frames.py "dist/Chika Mastering Lab.app"
+.venv/bin/python tests/apollo_integration.py "dist/Chika Mastering Lab.app"

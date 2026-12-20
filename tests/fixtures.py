@@ -19,6 +19,8 @@ for i in (1,2):
         '-c:a','pcm_s24le','-y',base/f'{i}.wav',data=x.tobytes())
 store=base/'Library'
 batch([base/'1.wav'],store)
+run('ffmpeg','-v','error','-f','f32le','-ar',str(RATE),'-ac','2','-i','pipe:0',
+    '-c:a','pcm_s24le','-y',base/'apollo5.wav',data=x[:5*RATE].tobytes())
 catalog=[json.loads(file.read_text()) for file in store.glob('*/song.json')]
 assert catalog and all(len(t['outputs'])==3 for t in catalog)
 (base/'library.json').write_text(json.dumps(catalog))
