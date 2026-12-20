@@ -4,13 +4,13 @@
 
 AI で作った曲をイヤホンで聴いていて、サ行が刺さる、静かなところで「サーッ」と鳴る、次の曲で急に音が大きくなる。そんなときに、気になる数秒を繰り返し聴きながら、どこまで補正するかを決められます。
 
-**[Mac 版をダウンロード（ZIP）](https://github.com/lero003/chika-mastering-lab/releases/download/v5.5.0-beta.1/ChikaMasteringLab-5.5.0-beta.1-macOS-arm64.zip)**　·　[リリースノート](https://github.com/lero003/chika-mastering-lab/releases/tag/v5.5.0-beta.1)　·　[不具合を報告](https://github.com/lero003/chika-mastering-lab/issues/new)
+**[Mac 版をダウンロード（ZIP）](https://github.com/lero003/chika-mastering-lab/releases/download/v5.6.0-beta.1/ChikaMasteringLab-5.6.0-beta.1-macOS-arm64.zip)**　·　[リリースノート](https://github.com/lero003/chika-mastering-lab/releases/tag/v5.6.0-beta.1)　·　[不具合を報告](https://github.com/lero003/chika-mastering-lab/issues/new)
 
-**5.5.0 Beta 1**　｜　Apple Silicon　｜　macOS 15 以降　｜　日本語 UI　｜　オフライン処理
+**5.6.0 Beta 1**　｜　Apple Silicon　｜　macOS 15 以降　｜　日本語 UI　｜　オフライン処理
+
+**5.6.0 Beta 1 の新機能**　任意の **AI 帯域復元（Apollo）** を追加しました。モデルはアプリに同梱せず、マスタリング画面の「導入する（約 63 MB）」を押したときだけダウンロードします。ON では Apollo で帯域を補ってから、自動トゲ抜き・高域補正・音量調整・書き出しへ進みます。OFF の音は従来と完全に同じです。
 
 **5.5.0 Beta 1 の新機能**　サ行やシンバルの刺さりを自動で丸める **自動トゲ抜き（OFF / 弱 / 中 / 強 / 極）** と、高域補正を通さない **補正なし** を追加しました。聴き比べ画面からもトゲ抜きを切り替えて、同じ曲をその場で作り直せます。
-
-**AI 帯域復元（Apollo）（任意アドオン）** も追加しました。モデルはアプリに同梱せず、マスタリング画面の「導入する（約 63 MB）」を押したときだけダウンロードします。ON では Apollo で帯域を補ってから、自動トゲ抜き・高域補正・音量調整・書き出しへ進みます。OFF の音は従来と完全に同じです。
 
 ![聴き比べ画面。左に曲の一覧、中央に原音と3段階の補正、波形、試聴する区間の候補が並ぶ](docs/comparison.png)
 

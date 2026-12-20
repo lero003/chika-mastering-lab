@@ -1,6 +1,6 @@
-# Chika Mastering Lab 5.5.0 Beta 1 のリリース手順
+# Chika Mastering Lab 5.6.0 Beta 1 のリリース手順
 
-タグは `v5.5.0-beta.1`、ビルド番号は 55001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg・LAME・audio.cpp のライセンス表示とソースを同梱します。Apollo モデル（CC BY-SA 4.0）は任意アドオンで、アプリには同梱しません。
+タグは `v5.6.0-beta.1`、ビルド番号は 56001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg・LAME・audio.cpp のライセンス表示とソースを同梱します。Apollo モデル（CC BY-SA 4.0）は任意アドオンで、アプリには同梱しません。
 
 ## 配布候補を作る
 
