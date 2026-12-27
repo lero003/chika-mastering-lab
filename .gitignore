@@ -25,6 +25,7 @@
 !/tests/*.sh
 !/tests/noise_preview_unit.mm
 !/tests/restore_unit.mm
+!/tests/intra_track_unit.mm
 # Local-only preview apps and reference-song harnesses stay out of Git.
 /tests/build-noise-preview.sh
 /tests/build-restore-preview.sh

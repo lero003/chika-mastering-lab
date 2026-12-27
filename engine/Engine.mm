@@ -1,6 +1,7 @@
 #include "Analysis.hpp"
 #include "Apollo.hpp"
 #include "DeHarsh.hpp"
+#include "IntraTrack.hpp"
 #include "NoisePreview.hpp"
 #include "Restore.hpp"
 #include <atomic>
@@ -34,7 +35,8 @@ struct Staging {
     }
     ~Staging(){[fm() removeItemAtPath:path error:nil];}
 };
-inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format,bool apollo,bool matchSelection,bool restoreMode=false){
+inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format,bool apollo,bool matchSelection,
+                     bool restoreMode=false,bool intraTrackLevel=false){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
@@ -42,6 +44,7 @@ inline Text allocate(Text parent,int preset,int deHarsh,double target,Text forma
     if(apollo) suffix=[suffix stringByAppendingString:@"・帯域復元"];
     if(matchSelection) suffix=[suffix stringByAppendingString:@"・音量統一"];
     if(restoreMode) suffix=[suffix stringByAppendingString:@"・リストア β"];
+    if(intraTrackLevel) suffix=[suffix stringByAppendingString:@"・曲内音量補正"];
     Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@%@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString,suffix];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
@@ -81,6 +84,13 @@ inline bool masteringModeIsRestore(Dict req){
     require([value isKindOfClass:NSString.class]&&
             [@[@"standard",@"restore"] containsObject:value],@"マスタリング方式が不正です");
     return [value isEqual:@"restore"];
+}
+inline bool exportBool(Dict req,Text key,bool fallback=false){
+    id value=req[key];
+    if(!value) return fallback;
+    require([value isKindOfClass:NSNumber.class]&&
+            (strcmp([value objCType],"c")==0||strcmp([value objCType],"B")==0),@"書き出し設定が不正です");
+    return [value boolValue];
 }
 inline double previewDuration(Text path,Dict info){
     Dict audio=stream(info);
@@ -307,6 +317,12 @@ struct TrackOutcome {
     int restoreForcedOffWindows=0;
     int restoreSwitches=0;
     vector<restore::WindowDecision> decisions;
+    bool intraRequested=false;
+    bool intraApplied=false;
+    double intraMaxReduction=0;
+    Text intraSkipCode=@"";
+    Text intraSkipText=@"";
+    vector<intra::Segment> intraSegments;
     Text error=@"";
     double lufs=0,peak=0,reduction=0;
 };
@@ -324,6 +340,7 @@ struct Batch {
     int preset,deHarshPreset;
     bool deHarshComparison;
     bool hpf,compare,reprocess,apollo,restoreMode=false,matchRequested=false;
+    bool intraRequested=false;
     bool hasReference=false;
     double referenceLevel=0,requestedTarget=0;
     double target;
@@ -336,7 +353,9 @@ struct Batch {
     mutex output;
     Batch(Dict req,Text cancel):marker(cancel),format(req[@"format"]),library(req[@"library"]),paths(req[@"paths"]),
         hpf([req[@"highpass"] boolValue]),compare(![req[@"destination"] length]),
-        reprocess([req[@"reprocess"] boolValue]),apollo([req[@"apollo"] boolValue]),target([req[@"target"] doubleValue]),
+        reprocess([req[@"reprocess"] boolValue]),apollo([req[@"apollo"] boolValue]),
+        intraRequested(exportBool(req,@"intraTrackLevel")),
+        target([req[@"target"] doubleValue]),
         fractions(paths.count),names([NSMutableArray array]){
         NSUInteger presetIndex=req[@"preset"]?[@[@"none",@"natural",@"strong",@"maximum"] indexOfObject:req[@"preset"]]:NSNotFound;
         if(!compare) require(presetIndex!=NSNotFound,@"書き出し設定が不正です");
@@ -352,6 +371,7 @@ struct Batch {
         requestedTarget=target;
         matchRequested=[req[@"matchSelection"] boolValue];
         if(compare) require(!restoreMode,@"比較取り込みではマスタリング方式を指定できません");
+        if(compare) require(!intraRequested,@"曲内音量補正は書き出しでのみ指定できます");
         if(apollo) require(library.length>0&&[fm() fileExistsAtPath:join(library,@"Addons/Apollo/apollo-orig.gguf")],
             @"AI 帯域復元（Apollo）のモデルが見つかりません。マスタリング画面の「AI 帯域復元（Apollo）」から導入してください。");
         if(compare){
@@ -367,7 +387,8 @@ struct Batch {
                 target=reference.doubleValue;
             }
             if(paths.count>1 && matchRequested) prepared.resize(paths.count);
-            folder=allocate(req[@"destination"],preset,deHarshPreset,target,format,apollo,!prepared.empty(),restoreMode);
+            folder=allocate(req[@"destination"],preset,deHarshPreset,target,format,apollo,!prepared.empty(),
+                            restoreMode,intraRequested);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
                 Text stem=file.lastPathComponent.stringByDeletingPathExtension;
@@ -387,6 +408,7 @@ struct Batch {
             o.mode=restoreMode?@"restore":@"standard";
             o.restoreStatus=restoreMode?@"pending":@"standard";
             o.apolloRequested=apollo;
+            o.intraRequested=intraRequested;
         }
     }
     bool stopped(){return [fm() fileExistsAtPath:marker];}
@@ -422,6 +444,36 @@ struct Batch {
                     @"transition":@(d.transition.c_str()),@"reason":@(d.reason.c_str())}];
             info[@"restoreDecisions"]=windows;
         }
+        auto rounded=[](double v,int places){
+            const double scale=std::pow(10.0,places);
+            return std::round(v*scale)/scale;
+        };
+        NSMutableDictionary *intraInfo=[@{
+            @"requested":@(o.intraRequested),
+            @"applied":@(o.intraApplied),
+            @"maxReductionDb":@(rounded(o.intraMaxReduction,2))} mutableCopy];
+        if(o.intraApplied){
+            intraInfo[@"segments"]=@[];
+            if(detailed){
+                NSMutableArray *segments=[NSMutableArray array];
+                for(const auto& s:o.intraSegments)
+                    [segments addObject:@{@"startSeconds":@(rounded(s.startSeconds,3)),
+                        @"endSeconds":@(rounded(s.endSeconds,3)),
+                        @"reductionDb":@(rounded(s.reductionDb,2)),@"riseLU":@(rounded(s.riseLu,2)),
+                        @"heldToEnd":@(s.heldToEnd),@"kind":@(s.kind.c_str())}];
+                intraInfo[@"segments"]=segments;
+            }
+        }else{
+            Text code=o.intraSkipCode,text=o.intraSkipText;
+            if(!o.intraRequested){code=@"off";text=@"OFF";}
+            else if(!o.attempted){code=@"not-processed";text=@"未処理";}
+            else if(o.failed&&!code.length){code=@"failed";text=@"曲内音量補正の処理に失敗";}
+            else if(!o.saved&&!code.length){code=@"not-processed";text=@"未処理";}
+            if(!code.length){code=@"no-candidate";text=@"該当箇所なし";}
+            intraInfo[@"skipReason"]=code;
+            intraInfo[@"skipReasonText"]=text;
+        }
+        info[@"intraTrackLevel"]=intraInfo;
         return info;
     }
     void writeManifest(){
@@ -455,6 +507,7 @@ struct Batch {
             @"highpass":@(hpf),
             @"matchSelection":@(matchRequested),
             @"matchSelectionApplied":@(matchApplied),
+            @"intraTrackLevel":@(intraRequested),
             @"targetLUFS":@(target),
             @"requestedTargetLUFS":@(requestedTarget),
             @"completed":@(!stopped()),
@@ -630,7 +683,49 @@ struct Batch {
             audio=filter.render(s.audio,filter.controls(s.audio),1+.75*preset);
         }else audio=std::move(s.audio);
         Audio().swap(s.audio);
-        report(i,restoreMode?.84:(apollo?.84:.55),@"音量調整・書き出し・検証中");
+        const double volumeProgress=restoreMode?.84:(apollo?.84:.55);
+        if(intraRequested){
+            report(i,volumeProgress-.01,@"曲内の音量変化を解析中");
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            const char *delay=getenv("CHIKA_TEST_INTRA_DELAY_MS");
+            const char *delayIndex=getenv("CHIKA_TEST_INTRA_DELAY_INDEX");
+            const bool selectedDelay=!delayIndex||!*delayIndex||std::atoi(delayIndex)==i+1;
+            if(delay&&*delay&&selectedDelay)
+                usleep(static_cast<useconds_t>(std::max(0,std::atoi(delay)))*1000);
+            testCaptureAudio(capture,[NSString stringWithFormat:@"intra-pre-48k-%d.f32",i+1],audio);
+            const char *force=getenv("CHIKA_TEST_INTRA_FAIL");
+            const char *failIndex=getenv("CHIKA_TEST_INTRA_FAIL_INDEX");
+            const bool selectedFailure=failIndex&&*failIndex&&std::atoi(failIndex)==i+1;
+            if((force&&*force)||selectedFailure)
+                throw runtime_error("テスト用に曲内音量補正を失敗させました");
+#endif
+            try{
+                auto levels=shortTermLoudness(audio);
+                if(stopped()) throw Stopped{};
+                auto summary=intra::analyze(audio,levels);
+                outcome.intraSkipCode=@(summary.reason.c_str());
+                outcome.intraSkipText=@(summary.reasonText.c_str());
+                outcome.intraApplied=summary.applied;
+                outcome.intraMaxReduction=summary.maxReductionDb;
+                outcome.intraSegments=summary.segments;
+                if(summary.applied){
+                    Audio adjusted=intra::render(audio,summary);
+                    if(stopped()) throw Stopped{};
+                    audio.swap(adjusted);
+                }
+            }catch(const Stopped&){
+                throw;
+            }catch(const exception& e){
+                outcome.intraApplied=false;
+                outcome.intraSkipCode=@"failed";
+                outcome.intraSkipText=@(e.what());
+                throw;
+            }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            testCaptureAudio(capture,[NSString stringWithFormat:@"intra-post-48k-%d.f32",i+1],audio);
+#endif
+        }
+        report(i,volumeProgress,@"音量調整・書き出し・検証中");
         Text variant=label(preset);
         if(deHarshPreset) variant=[variant stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
         if(apollo) variant=[variant stringByAppendingString:@"・帯域復元"];
@@ -892,6 +987,7 @@ int main(int argc,char **argv){
             require([request[@"paths"] isKindOfClass:NSArray.class]&&[request[@"root"] isAbsolutePath],@"処理設定を読み取れません");
             if([request[@"measureOnly"] boolValue]){
                 require(!masteringModeIsRestore(request),@"基準曲の測定ではマスタリング方式を指定できません");
+                require(!exportBool(request,@"intraTrackLevel"),@"曲内音量補正は書き出しでのみ指定できます");
                 List paths=request[@"paths"];
                 require(paths.count==1,@"基準曲を1曲選んでください");
                 Text path=paths.firstObject;

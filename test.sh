@@ -3,6 +3,7 @@ set -euo pipefail
 cd "${0:A:h}"
 ./build.sh
 .venv/bin/python tests/fixtures.py
+tests/check-intra-track.sh
 tests/check-v6-ui.sh
 xcrun clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Werror -framework Accelerate \
     -framework Foundation tests/restore_unit.mm -o .build/check-restore-unit

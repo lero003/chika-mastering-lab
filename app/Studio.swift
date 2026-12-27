@@ -787,6 +787,10 @@ private struct VolumeControls: View {
 
             Divider().overlay(ChikaTheme.border)
 
+            intraTrackControl
+
+            Divider().overlay(ChikaTheme.border)
+
             matchControl
 
             if includePeak {
@@ -937,6 +941,33 @@ private struct VolumeControls: View {
             Text(matchDescription)
                 .font(.system(size:10.5))
                 .foregroundStyle(session.selected.count < 2 ? ChikaTheme.warning.opacity(0.9) : ChikaTheme.secondary)
+                .fixedSize(horizontal:false, vertical:true)
+        }
+    }
+
+    private var intraTrackControl: some View {
+        VStack(alignment:.leading, spacing:6) {
+            HStack(spacing:7) {
+                Text("曲中の音量上昇を抑える")
+                    .font(.system(size:13.5, weight:.medium))
+                    .foregroundStyle(ChikaTheme.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                ChikaInfoButton(
+                    label:"曲中の音量上昇を抑える",
+                    text:"急な音量上昇（最大3 dB）に加え、2番以降などに続く持続的な音量上昇（最大1.5 dB）も、合わせて最大3 dBまで緩やかに抑えます。小さな音の持ち上げや、サビなど繰り返す自然な強弱の抑制はしません。"
+                )
+                Spacer(minLength:4)
+                Toggle("曲中の音量上昇を抑える", isOn:$session.intraTrackLevel)
+                    .labelsHidden()
+                    .toggleStyle(ChikaSwitchToggleStyle())
+                    .disabled(locked)
+                    .accessibilityLabel("曲中の音量上昇を抑える")
+                    .accessibilityValue(session.intraTrackLevel ? "ON" : "OFF")
+            }
+            Text("急な上昇に加え、2番以降などに続く音量上昇も合わせて最大3 dBまで抑えます。静かな部分は持ち上げません。")
+                .font(.system(size:10.5))
+                .foregroundStyle(ChikaTheme.secondary)
                 .fixedSize(horizontal:false, vertical:true)
         }
     }

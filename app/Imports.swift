@@ -21,6 +21,7 @@ struct ImportJob: Sendable {
              reprocess: Bool = false, target: Double = -17.5, highpass: Bool = false, format: String = "alac",
              measureOnly: Bool = false, referenceLUFS: Double? = nil, apollo: Bool = false,
              libraryRoot: URL? = nil, matchSelection: Bool = false, masteringMode: String? = nil,
+             intraTrackLevel: Bool = false,
              publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
@@ -39,6 +40,9 @@ struct ImportJob: Sendable {
         payload["apollo"]=apollo
         if matchSelection { payload["matchSelection"]=true }
         if let masteringMode { payload["masteringMode"]=masteringMode }
+        if intraTrackLevel, destination != nil, !measureOnly, !reprocess {
+            payload["intraTrackLevel"]=true
+        }
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
             try? manager.removeItem(at:request)

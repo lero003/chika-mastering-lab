@@ -9,11 +9,11 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     subprocess.run(['ditto',app,moved],check=True)
     subprocess.run(['codesign','--verify','--deep','--strict',moved],check=True)
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
-    assert info['CFBundleShortVersionString']=='6.0.0'
+    assert info['CFBundleShortVersionString']=='6.1.0'
     bundle=moved/'Contents'
     assert info['LSMinimumSystemVersion']=='15.0'
-    assert info['CFBundleVersion']=='60001'
-    assert info['ChikaReleaseVersion']=='6.0.0-beta.1'
+    assert info['CFBundleVersion']=='61001'
+    assert info['ChikaReleaseVersion']=='6.1.0-beta.1'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
@@ -24,7 +24,9 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     tools=bundle/'MacOS'
     assert (tools/'audiocpp_cli').is_file()
     engine_bytes=(tools/'ChikaEngine').read_bytes()
-    for name in ('CHIKA_TEST_CAPTURE_AUDIO','CHIKA_TEST_RESTORE_FAIL','CHIKA_TEST_STANDARD_FAIL'):
+    for name in ('CHIKA_TEST_CAPTURE_AUDIO','CHIKA_TEST_RESTORE_FAIL','CHIKA_TEST_STANDARD_FAIL',
+                 'CHIKA_TEST_INTRA_FAIL','CHIKA_TEST_INTRA_FAIL_INDEX',
+                 'CHIKA_TEST_INTRA_DELAY_MS','CHIKA_TEST_INTRA_DELAY_INDEX'):
         assert name.encode() not in engine_bytes, name
     assert not (bundle/'Frameworks/libomp.dylib').exists(), 'unused libomp must not be bundled'
     assert not list(moved.rglob('*.gguf')), 'Apollo model must not be bundled'
@@ -96,6 +98,15 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     assert abs(track['lufs']+11.7)<.11 and '-11.7 LUFS ALAC' in Path(track['key']).parent.name
     measured=invoke(paths=[track['key']],measureOnly=True)[0]['lufs']
     assert measured==track['lufs']
+    rows=invoke(paths=paths[:1],format='wav',intraTrackLevel=True)
+    intra=next(r for r in rows if r['kind']=='saved')
+    assert '曲内音量補正' in Path(intra['key']).parent.name, intra
+    intra_manifest=json.loads((Path(intra['key']).parent/'export.json').read_text())
+    assert intra_manifest['intraTrackLevel'] is True, intra_manifest
+    intra_record=intra_manifest['tracks'][0]['intraTrackLevel']
+    assert intra_record['requested'] is True and intra_record['applied'] is False, intra_record
+    assert intra_record['skipReason']=='too-short' and intra_record['maxReductionDb']==0, intra_record
+    print('PASS standalone OFF/ON intra-track request, folder suffix and per-track record')
     # Repeated transients require both limiting and loudness compensation.
     beats=root/'beats.wav'
     with wave.open(str(beats),'wb') as out:

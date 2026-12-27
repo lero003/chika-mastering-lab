@@ -2,6 +2,9 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #include "DSP.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -207,6 +210,43 @@ inline Meter measure(const Audio* input,Text path=nil){
         return v;
     };
     return {readValue(@"I:"),readValue(@"LRA:"),readValue(@"Peak:")};
+}
+// 3-second short-term loudness on the same 100 ms grid as ebur128.  The first
+// incomplete windows and values at or below -70 LUFS (silence) are NaN.  A
+// malformed or missing frame-log line is an error, not a silent skip.
+inline vector<double> shortTermLoudness(const Audio& input){
+    NSMutableArray *args=[@[@"-hide_banner",@"-nostats",@"-nostdin",@"-xerror",@"-loglevel",@"verbose"] mutableCopy];
+    [args addObjectsFromArray:pcmArgs()];
+    [args addObjectsFromArray:@[@"-map",@"0:a:0",@"-af",@"ebur128=peak=true:framelog=verbose",@"-f",@"null",@"-"]];
+    NSData *data=runTool(@"ffmpeg",args,&input,true);
+    require(data.length>0,@"短時間ラウドネスを測定できません");
+    Text lines=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    require(lines!=nil,@"短時間ラウドネスを測定できません");
+    vector<double> levels((input.size()/2+4799)/4800,std::numeric_limits<double>::quiet_NaN());
+    int timeLines=0,levelTokens=0;
+    for(Text line in [lines componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]){
+        NSRange marker=[line rangeOfString:@"] t:"];
+        if(marker.location==NSNotFound) continue;
+        timeLines++;
+        NSScanner *timeScanner=[NSScanner scannerWithString:[line substringFromIndex:NSMaxRange(marker)]];
+        double time=0;
+        require([timeScanner scanDouble:&time]&&std::isfinite(time)&&time>=0,@"短時間ラウドネスの時刻を読み取れません");
+        NSRange levelRange=[line rangeOfString:@" S:"];
+        require(levelRange.location!=NSNotFound,@"短時間ラウドネスの値がありません");
+        NSCharacterSet *space=NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        Text valueText=[[line substringFromIndex:NSMaxRange(levelRange)] stringByTrimmingCharactersInSet:space];
+        NSRange end=[valueText rangeOfCharacterFromSet:space];
+        Text token=end.location==NSNotFound?valueText:[valueText substringToIndex:end.location];
+        char *parsedEnd=nullptr;
+        double level=std::strtod(token.UTF8String,&parsedEnd);
+        require(parsedEnd!=token.UTF8String&&*parsedEnd=='\0',@"短時間ラウドネスの値を読み取れません");
+        levelTokens++;
+        if(time+1e-3<3.0||!std::isfinite(level)||level<=-70.0) continue;
+        const long long index=llround(time*10.0)-1;
+        if(index>=0&&index<static_cast<long long>(levels.size())) levels[static_cast<size_t>(index)]=level;
+    }
+    require(timeLines>0&&levelTokens>0,@"短時間ラウドネスの出力が不足しています");
+    return levels;
 }
 inline Dict codecs(){
     return @{@"alac":@[@"m4a",@"alac",@"-sample_fmt",@"s32p",@"-movflags",@"+faststart"],

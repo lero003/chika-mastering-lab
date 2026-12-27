@@ -29,6 +29,7 @@ import SwiftUI
         try await captureCancelled(output:output, root:root)
         try await captureAllFailed(output:output, root:root)
         try await captureSettings(output:output, root:root)
+        try await captureIntraTrack(output:output, root:root)
         let required = [
             "v6-four-pane-1440x900.png",
             "v6-three-pane-1120x820.png",
@@ -42,6 +43,8 @@ import SwiftUI
             "v6-cancelled-1120x820.png",
             "v6-all-failed-1120x820.png",
             "v6-settings-650x650.png",
+            "v6-intra-track-1020x740.png",
+            "v6-intra-track-1440x900.png",
         ]
         for name in required {
             let url = output.appending(path:name)
@@ -215,12 +218,23 @@ import SwiftUI
         try render(view, size:CGSize(width:650, height:650), to:output.appending(path:"v6-settings-650x650.png"))
     }
 
+    @MainActor static func captureIntraTrack(output:URL, root:URL) async throws {
+        let compact = makeFixture(root:root, name:"intra-compact", mode:.standard)
+        compact.session.intraTrackLevel = true
+        try render(rootView(session:compact.session, metadata:compact.metadata, width:1020, height:740, title:"曲内音量補正・最小幅"),
+                   size:CGSize(width:1020, height:740), to:output.appending(path:"v6-intra-track-1020x740.png"))
+        let wide = makeFixture(root:root, name:"intra-wide", mode:.standard)
+        wide.session.intraTrackLevel = true
+        try render(rootView(session:wide.session, metadata:wide.metadata, width:1440, height:900, title:"曲内音量補正・4ペイン"),
+                   size:CGSize(width:1440, height:900), to:output.appending(path:"v6-intra-track-1440x900.png"))
+    }
+
     @MainActor static func rootView(session:ExportSession, metadata:TrackMetadataStore, width:CGFloat, height:CGFloat, title:String) -> some View {
         VStack(spacing:0) {
             ChikaTopBar(
                 compare:.constant(false),
                 busy:session.busy,
-                version:"6.0.0-beta.1",
+                version:"6.1.0-beta.1",
                 openSettings:{}
             )
             Rectangle().fill(ChikaTheme.border.opacity(0.9)).frame(height:1)

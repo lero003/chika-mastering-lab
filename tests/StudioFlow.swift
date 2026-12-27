@@ -23,12 +23,38 @@ import Foundation
         defaults.set("invalid",forKey:"exportHighpass")
         defaults.set("invalid",forKey:"exportMatchSelection")
         defaults.set("invalid",forKey:"exportApollo")
+        defaults.set("invalid",forKey:"exportIntraTrackLevel")
         let session=ExportSession(root:root,defaults:defaults)
         precondition(session.isDefault)
         precondition(session.masteringMode == .standard)
         precondition(session.setting == .natural && session.deHarsh == .gentle)
         precondition(session.deHarshStrength == .gentle && !session.apollo)
         precondition(session.target == -14 && session.highpass && session.matchSelection && session.format == "alac")
+        precondition(!session.intraTrackLevel)
+        let boolDefaultsName="StudioBool-"+UUID().uuidString
+        let boolDefaults=UserDefaults(suiteName:boolDefaultsName)!
+        defer { boolDefaults.removePersistentDomain(forName:boolDefaultsName) }
+        boolDefaults.set(1,forKey:"exportIntraTrackLevel")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
+        boolDefaults.set(0,forKey:"exportIntraTrackLevel")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
+        boolDefaults.set(true,forKey:"exportIntraTrackLevel")
+        precondition(ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
+        boolDefaults.set(false,forKey:"exportIntraTrackLevel")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
+        session.intraTrackLevel = true
+        precondition(!session.isDefault && ExportSession(root:root,defaults:defaults).intraTrackLevel)
+        precondition(session.appliedSettingChips.contains("曲内音量補正"))
+        session.message = "前回の結果"
+        session.result = dir
+        session.progress = 0.4
+        session.intraTrackLevel = false
+        precondition(session.message.isEmpty && session.result == nil && session.progress == 0)
+        precondition(!ExportSession(root:root,defaults:defaults).intraTrackLevel)
+        session.intraTrackLevel = true
+        session.restoreDefaults()
+        precondition(!session.intraTrackLevel && session.isDefault)
+        precondition(!ExportSession(root:root,defaults:defaults).intraTrackLevel)
         session.masteringMode = .restore
         precondition(!session.isDefault && ExportSession(root:root,defaults:defaults).masteringMode == .restore)
         session.masteringMode = .standard
@@ -234,9 +260,11 @@ import Foundation
         legacyDefaults.set("strong",forKey:"exportSetting")
         legacyDefaults.set("strong",forKey:"exportCorrection")
         legacyDefaults.set("restore",forKey:"exportMasteringMode")
+        legacyDefaults.set(2,forKey:"exportIntraTrackLevel")
         let legacy=ExportSession(root:root,defaults:legacyDefaults)
         precondition(legacy.masteringMode == .restore && legacy.setting == .strong)
         precondition(legacy.deHarsh == .off && legacy.highpass == false && legacy.matchSelection == false)
+        precondition(!legacy.intraTrackLevel)
         precondition(legacy.target == -17.5 && legacy.format == "wav" && !legacy.isDefault)
         legacy.setDeHarshEnabled(true)
         precondition(legacy.deHarsh == .gentle)
@@ -249,7 +277,8 @@ import Foundation
         legacyReopened.restoreDefaults()
         precondition(legacyReopened.isDefault && legacyReopened.deHarsh == .gentle
             && legacyReopened.deHarshStrength == .gentle && legacyReopened.target == -14
-            && legacyReopened.highpass && legacyReopened.matchSelection && legacyReopened.format == "alac")
+            && legacyReopened.highpass && legacyReopened.matchSelection
+            && !legacyReopened.intraTrackLevel && legacyReopened.format == "alac")
         print("PASS legacy OFF and valid old values survive, invalid values use v6 defaults")
 
         let deterministicOutA=dir.appending(path:"deterministic-a")
@@ -289,6 +318,26 @@ import Foundation
         let offSecond = try Data(contentsOf:session.written.values.first!)
         precondition(offFirst == offSecond)
         print("PASS identical v6 settings produce matching measurements, <=2 LSB with De-Harsh, and identical OFF WAV bytes")
+
+        session.intraTrackLevel = true
+        session.start()
+        while session.busy { try await Task.sleep(for:.milliseconds(50)) }
+        precondition(session.written.count == 1 && session.failures.isEmpty && session.result != nil)
+        precondition(session.result!.lastPathComponent.contains("・曲内音量補正"))
+        let intraManifest = try JSONSerialization.jsonObject(
+            with:Data(contentsOf:session.result!.appending(path:"export.json"))
+        ) as? [String:Any]
+        precondition(intraManifest?["intraTrackLevel"] as? Bool == true)
+        let intraTrack = (intraManifest?["tracks"] as? [[String:Any]])?.first?["intraTrackLevel"] as? [String:Any]
+        precondition(intraTrack?["requested"] as? Bool == true)
+        if intraTrack?["applied"] as? Bool == true {
+            precondition((intraTrack?["maxReductionDb"] as? Double ?? 0) > 0)
+            precondition(((intraTrack?["segments"] as? [[String:Any]])?.isEmpty == false))
+        } else {
+            precondition((intraTrack?["skipReason"] as? String)?.isEmpty == false)
+        }
+        session.intraTrackLevel = false
+        print("PASS intra-track setting produces the folder suffix and per-track export record")
 
         let outcomeDefaultsName="StudioOutcome-"+UUID().uuidString
         let outcomeDefaults=UserDefaults(suiteName:outcomeDefaultsName)!

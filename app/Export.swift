@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CoreFoundation
 
 enum MasteringMode: String, CaseIterable, Identifiable, Sendable {
     case standard, restore
@@ -218,6 +219,16 @@ struct SourceScan: Sendable {
     var matchSelection: Bool {
         didSet { defaults.set(matchSelection,forKey:"exportMatchSelection") }
     }
+    /// Export-only correction for an abrupt loudness step inside one track.
+    /// Missing, legacy and non-Boolean stored values are OFF.
+    var intraTrackLevel: Bool {
+        didSet {
+            defaults.set(intraTrackLevel,forKey:"exportIntraTrackLevel")
+            if oldValue != intraTrackLevel,busy == false,scanning == false,measuring == false,addon.isDownloading == false {
+                reset()
+            }
+        }
+    }
     private(set) var matchedLevel: Double?
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
@@ -225,7 +236,8 @@ struct SourceScan: Sendable {
     var isDefault: Bool {
         masteringMode == .standard && setting == .natural && deHarsh == Self.defaultDeHarsh
             && deHarshStrength == Self.defaultDeHarsh && !apollo && target == Self.defaultTarget
-            && highpass == Self.defaultHighpass && matchSelection == Self.defaultMatchSelection && format == "alac"
+            && highpass == Self.defaultHighpass && matchSelection == Self.defaultMatchSelection
+            && !intraTrackLevel && format == "alac"
     }
     func restoreDefaults() {
         guard !busy,!measuring,!addon.isDownloading else { return }
@@ -237,6 +249,7 @@ struct SourceScan: Sendable {
         target = Self.defaultTarget
         format = "alac"
         matchSelection = Self.defaultMatchSelection
+        intraTrackLevel = false
         highpass = Self.defaultHighpass
         reset()
     }
@@ -262,6 +275,11 @@ struct SourceScan: Sendable {
         let number = value.rounded() == value ? String(format:"%.0f",abs(value)) : String(format:"%.1f",abs(value))
         return (value < 0 ? "−" : "+") + number
     }
+    private static func storedBoolean(_ defaults: UserDefaults, _ key: String) -> Bool? {
+        guard let value = defaults.object(forKey: key) else { return nil }
+        guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
+        return value as? Bool
+    }
     var appliedSettingChips: [String] {
         var chips:[String] = []
         if masteringMode == .restore { chips.append("リストア β") }
@@ -271,6 +289,7 @@ struct SourceScan: Sendable {
         if highpass { chips.append("低域低減") }
         chips.append(Self.signedLevel(effectiveTarget) + " LUFS")
         if matchSelection && selected.count >= 2 { chips.append("音量統一") }
+        if intraTrackLevel { chips.append("曲内音量補正") }
         chips.append(format.uppercased())
         return chips
     }
@@ -369,6 +388,7 @@ struct SourceScan: Sendable {
         format=Self.formats.contains(saved) ? saved : "alac"
         masteringMode=MasteringMode(rawValue:defaults.string(forKey:"exportMasteringMode") ?? "") ?? .standard
         matchSelection=(defaults.object(forKey:"exportMatchSelection") as? NSNumber)?.boolValue ?? Self.defaultMatchSelection
+        intraTrackLevel=Self.storedBoolean(defaults,"exportIntraTrackLevel") ?? false
         let fallback=root.appending(path:"output",directoryHint:.isDirectory)
         if let saved=defaults.url(forKey:"masterDestination"),
            !AppDataSafety.isProtectedDestination(saved,addonRoot:resolvedAddon.root,addonFolder:resolvedAddon.folderURL) {
@@ -541,7 +561,7 @@ struct SourceScan: Sendable {
                 try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,deHarsh:deHarsh.rawValue,
                                    target:target,highpass:highpass,format:format,referenceLUFS:reference.target,apollo:apollo,
                                    libraryRoot:addon.root,matchSelection:matchSelection && list.count>1,
-                                   masteringMode:mode.rawValue) { event in
+                                   masteringMode:mode.rawValue,intraTrackLevel:intraTrackLevel) { event in
                     let n=event.index ?? 0
                     let original=list.indices.contains(n-1) ? list[n-1] : nil
                     self.progress=event.progress ?? self.progress
