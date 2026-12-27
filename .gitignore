@@ -57,3 +57,4 @@ __pycache__/
 !/docs/
 /docs/*
 !/docs/comparison.png
+!/docs/v6/

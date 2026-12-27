@@ -17,6 +17,11 @@ private enum ListeningMode: String, CaseIterable, Identifiable {
     }
 }
 
+private enum LabSheet: String, Identifiable {
+    case settings, data
+    var id: String { rawValue }
+}
+
 @main struct Lab: App {
     @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
     @State private var player = Player()
@@ -25,35 +30,31 @@ private enum ListeningMode: String, CaseIterable, Identifiable {
     @State private var hover = false
     @State private var compare = false
     @State private var listeningMode = ListeningMode.correction
-    @State private var showDataManager = false
+    @State private var activeSheet: LabSheet?
     @State private var session = ExportSession()
+    @State private var metadata = TrackMetadataStore()
     var body: some Scene {
         Window("Chika Mastering Lab", id:"main") {
             VStack(spacing:0) {
-                HStack {
-                    Image(systemName:"waveform").foregroundStyle(tones[1]).font(.title2)
-                    Text("Chika Mastering Lab").font(.headline)
-                    if let version=Bundle.main.object(forInfoDictionaryKey:"ChikaReleaseVersion") as? String,
-                       version.contains("-beta.") {
-                        Text("Beta " + (version.components(separatedBy:"-beta.").last ?? ""))
-                            .font(.caption.weight(.semibold)).foregroundStyle(tones[1])
-                            .padding(.horizontal,7).padding(.vertical,3)
-                            .background(tones[1].opacity(0.12),in:.capsule)
-                            .help(version)
-                    }
-                    Spacer()
-                    Picker("画面", selection:$compare) {
-                        Text("マスタリング").tag(false)
-                        Text("聴き比べ").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented).frame(width:252).disabled(queue.busy || session.busy || session.addon.isDownloading)
-                }.padding(.horizontal,24).frame(height:52)
-                Divider()
+                ChikaTopBar(
+                    compare:$compare,
+                    busy:queue.busy || session.busy || session.addon.isDownloading,
+                    version:Bundle.main.object(forInfoDictionaryKey:"ChikaReleaseVersion") as? String,
+                    openSettings:{ activeSheet = .settings }
+                )
+                Rectangle().fill(ChikaTheme.border.opacity(0.9)).frame(height:1)
                 if compare { comparison }
-                else { Studio(session:session) }
+                else {
+                    Studio(
+                        session:session,
+                        metadata:metadata,
+                        onOpenSettings:{ activeSheet = .settings }
+                    )
+                }
             }
-            .frame(minWidth:1020,minHeight:820)
+            .frame(minWidth:1020,minHeight:740)
             .preferredColorScheme(.dark)
-            .background(Color(red:0.084,green:0.092,blue:0.118))
+            .background(ChikaTheme.canvas)
             .onChange(of:compare) { _,showing in
                 if !showing {
                     if player.playing { player.toggle() }
@@ -68,12 +69,21 @@ private enum ListeningMode: String, CaseIterable, Identifiable {
                 }
             }
             .onAppear { lifecycle.attach(queue:queue,session:session,preview:preview) }
-            .sheet(isPresented:$showDataManager) {
-                AppDataManagerView(player:player,session:session,queue:queue,preview:preview)
+            .sheet(item:$activeSheet) { sheet in
+                switch sheet {
+                case .settings:
+                    SettingsView(player:player, queue:queue, preview:preview, session:session)
+                case .data:
+                    AppDataManagerView(player:player,session:session,queue:queue,preview:preview)
+                }
             }
         }
-        .defaultSize(width:1130,height:830)
+        .defaultSize(width:1440,height:900)
         .commands {
+            CommandGroup(replacing:.appSettings) {
+                Button("設定…") { activeSheet = .settings }
+                    .keyboardShortcut(",", modifiers:.command)
+            }
             CommandGroup(after:.appInfo) {
                 Button("同梱ライブラリとライセンス") {
                     if let url=Bundle.main.url(forResource:"THIRD_PARTY",withExtension:"txt") {
@@ -88,7 +98,7 @@ private enum ListeningMode: String, CaseIterable, Identifiable {
                     } catch { NSApp.presentError(error) }
                 }
                 Button("アプリデータを管理 / アンインストール前の削除…") {
-                    showDataManager = true
+                    activeSheet = .data
                 }
             }
             CommandGroup(replacing:.newItem) {

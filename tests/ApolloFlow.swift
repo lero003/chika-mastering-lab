@@ -23,9 +23,13 @@ import Foundation
         precondition(!session.apollo && session.isDefault)
         session.apollo=true
         precondition(ExportSession(root:work,defaults:defaults,addon:addon).apollo)
+        session.deleteApolloAddon(queueBusy:true)
+        precondition(addon.isInstalled && session.apollo
+            && FileManager.default.fileExists(atPath:addon.modelURL.path),
+            "Apollo must not be deleted while comparison import is busy")
         session.restoreDefaults()
         precondition(!session.apollo && session.isDefault)
-        print("PASS Apollo setting persistence, default reset and installed-state gating")
+        print("PASS Apollo setting persistence, default reset, installed-state gating and queue-busy delete guard")
 
         let exportRoot=work.appending(path:"export-result")
         try fm.createDirectory(at:exportRoot,withIntermediateDirectories:true)

@@ -1,11 +1,11 @@
-# Chika Mastering Lab 5.7.0 Beta 1 のリリース手順
+# Chika Mastering Lab 6.0.0 Beta 1 のリリース手順
 
-タグは `v5.7.0-beta.1`、ビルド番号は 57001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg・LAME・audio.cpp のライセンス表示とソースを同梱します。Apollo モデル（CC BY-SA 4.0）は任意アドオンで、アプリには同梱しません。
+タグは `v6.0.0-beta.1`、ビルド番号は 60001、識別子は `dev.hazakura.ChikaMasteringLab` です。ベータ版は macOS 15 以降の Apple Silicon 向けです。アプリ本体には [MIT License](LICENSE) を付け、FFmpeg・LAME・audio.cpp のライセンス表示とソースを同梱します。Apollo モデル（CC BY-SA 4.0）は任意アドオンで、アプリには同梱しません。
 
 ## 配布候補を作る
 
 1. `build.sh` の `ChikaReleaseVersion` と `CFBundleVersion`、テスト、README、リリース本文を照合します。`git status --short --branch` と `git diff --check` を確認し、対象のコミットを記録します。
-2. [README](README.md) に従って `./test.sh` を実行します。開発ビルドで `dist/` が更新されるため署名の前に行います。`tests/standalone.py` は、同梱するすべての実行ファイルとライブラリの最低 OS が 15.0 以下であることも検査します。
+2. [README](README.md) に従って `./test.sh` を実行します。v6 のオフスクリーン画面検証、アイコンの 1x／2x と透明余白の検証も含まれます。開発ビルドで `dist/` が更新されるため署名の前に行います。`tests/standalone.py` は、同梱するすべての実行ファイルとライブラリの最低 OS が 15.0 以下であることも検査します。実機で Finder／Dock のアイコン、ウィンドウ幅による 4／3 ペイン切替、ⓘ のホバーとクリック、キーボード操作を確認します。
 3. 手元の Developer ID Application 証明書の識別子を環境変数 `SIGN_IDENTITY` に設定し、次を実行します。証明書や秘密鍵をリポジトリに入れないでください。
 
 ```sh

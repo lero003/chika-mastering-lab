@@ -153,6 +153,9 @@ struct SourceScan: Sendable {
 }
 
 @MainActor @Observable final class ExportSession {
+    enum CompletionState: Equatable {
+        case idle, completed, partial, cancelled, failed
+    }
     enum Reference {
         case none, measuring, measured(String, Double), failed(String)
         var target: Double? {
@@ -161,6 +164,10 @@ struct SourceScan: Sendable {
         }
     }
     static let cdTarget = -10.0
+    static let defaultTarget = -14.0
+    static let defaultHighpass = true
+    static let defaultMatchSelection = true
+    static let defaultDeHarsh = DeHarsh.gentle
     private(set) var reference = Reference.none
     var measuring: Bool {
         if case .measuring=reference { return true }
@@ -188,7 +195,17 @@ struct SourceScan: Sendable {
         }
     }
     var setting: Correction { didSet { defaults.set(setting.rawValue,forKey:"exportCorrection") } }
-    var deHarsh: DeHarsh { didSet { defaults.set(deHarsh.rawValue,forKey:"exportDeHarsh") } }
+    var deHarsh: DeHarsh {
+        didSet {
+            defaults.set(deHarsh.rawValue,forKey:"exportDeHarsh")
+            if deHarsh != .off { deHarshStrength = deHarsh }
+        }
+    }
+    /// The last non-OFF strength. Turning the switch off keeps this value so
+    /// turning it back on restores exactly what the user had selected.
+    private(set) var deHarshStrength: DeHarsh {
+        didSet { defaults.set(deHarshStrength.rawValue,forKey:"exportDeHarshStrength") }
+    }
     var apollo: Bool { didSet { defaults.set(apollo,forKey:"exportApollo") } }
     var target: Double {
         didSet {
@@ -196,23 +213,88 @@ struct SourceScan: Sendable {
             defaults.set(target,forKey:"exportTarget")
         }
     }
-    // Per session, so a one-off compilation never changes future album exports.
-    var matchSelection = false
+    /// Applies to the complete checked selection, even when tracks come from
+    /// different albums. The preference is restored on the next launch.
+    var matchSelection: Bool {
+        didSet { defaults.set(matchSelection,forKey:"exportMatchSelection") }
+    }
     private(set) var matchedLevel: Double?
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
-    var isDefault: Bool { masteringMode == .standard && setting == .natural && deHarsh == .off && !apollo && target == -17.5 && !highpass && !matchSelection && format == "alac" }
+    var effectiveTarget: Double { reference.target ?? target }
+    var isDefault: Bool {
+        masteringMode == .standard && setting == .natural && deHarsh == Self.defaultDeHarsh
+            && deHarshStrength == Self.defaultDeHarsh && !apollo && target == Self.defaultTarget
+            && highpass == Self.defaultHighpass && matchSelection == Self.defaultMatchSelection && format == "alac"
+    }
     func restoreDefaults() {
         guard !busy,!measuring,!addon.isDownloading else { return }
         masteringMode = .standard
         setting = .natural
-        deHarsh = .off
+        deHarshStrength = .gentle
+        deHarsh = .gentle
         apollo = false
-        target = -17.5
+        target = Self.defaultTarget
         format = "alac"
-        matchSelection = false
-        highpass = false
+        matchSelection = Self.defaultMatchSelection
+        highpass = Self.defaultHighpass
         reset()
+    }
+    func setDeHarshEnabled(_ enabled: Bool) {
+        if enabled {
+            guard deHarsh == .off else { return }
+            deHarsh = deHarshStrength
+        } else {
+            guard deHarsh != .off else { return }
+            deHarshStrength = deHarsh
+            deHarsh = .off
+        }
+    }
+    func setDeHarshStrength(_ strength: DeHarsh) {
+        guard strength != .off else {
+            setDeHarshEnabled(false)
+            return
+        }
+        deHarshStrength = strength
+        if deHarsh != .off { deHarsh = strength }
+    }
+    static func signedLevel(_ value: Double) -> String {
+        let number = value.rounded() == value ? String(format:"%.0f",abs(value)) : String(format:"%.1f",abs(value))
+        return (value < 0 ? "−" : "+") + number
+    }
+    var appliedSettingChips: [String] {
+        var chips:[String] = []
+        if masteringMode == .restore { chips.append("リストア β") }
+        chips.append(setting.name)
+        if apollo { chips.append("Apollo") }
+        if deHarsh != .off { chips.append("トゲ抜き \(deHarsh.name)") }
+        if highpass { chips.append("低域低減") }
+        chips.append(Self.signedLevel(effectiveTarget) + " LUFS")
+        if matchSelection && selected.count >= 2 { chips.append("音量統一") }
+        chips.append(format.uppercased())
+        return chips
+    }
+    var qualityWarnings: [String] {
+        var warnings:[String] = []
+        if masteringMode == .restore {
+            warnings.append("リストア β は、声や余韻が変わる場合があります。原音と聴き比べてください。")
+        }
+        if deHarsh == .extreme && (setting == .strong || setting == .maximum) {
+            let label = setting == .maximum ? "最高補正" : "強め補正"
+            warnings.append("\(label)＋トゲ抜き「極」は高域を非常に強く抑えます。こもりや抜けの悪化が気になるときは、補正を弱めるか、トゲ抜きの強さを下げてください。")
+        } else if setting == .maximum {
+            warnings.append(setting.advice(
+                deHarsh:deHarsh,
+                masteringMode:masteringMode,
+                apollo:apollo,
+                highpass:highpass
+            ))
+        } else if setting == .strong {
+            warnings.append("強め補正は高域を強く抑えます。こもりが気になるときは自然補正へ戻してください。")
+        } else if deHarsh == .extreme {
+            warnings.append("トゲ抜き「極」は高域を最も強く抑えます。こもりが気になるときは一段階下げてください。")
+        }
+        return warnings
     }
     static func summary(_ event:JobEvent) -> String? {
         guard let message=event.message, let reduction=event.reduction, reduction>=0.1 else { return event.message }
@@ -221,6 +303,9 @@ struct SourceScan: Sendable {
     var results = [URL:String]()
     private(set) var outcomes = [URL:TrackOutcome]()
     private(set) var runMode: MasteringMode?
+    private(set) var wasCancelled = false
+    private(set) var runTotal = 0
+    private(set) var runError: String?
     var active = Set<URL>()
     var belowTarget = 0
     var scanning = false
@@ -239,7 +324,17 @@ struct SourceScan: Sendable {
     private var scanTask: Task<SourceScan,Never>?
     private var generation=0
     private var started=false
+    private(set) var filesRevision = 0
+    var completionState: CompletionState {
+        if wasCancelled { return .cancelled }
+        guard runMode != nil else { return .idle }
+        if runError != nil { return .failed }
+        if written.isEmpty { return .failed }
+        if failures.isEmpty && runTotal > 0 && written.count >= runTotal { return .completed }
+        return failures.isEmpty ? .failed : .partial
+    }
     var locked: Bool { busy || scanning || addon.isDownloading }
+    var controlsLocked: Bool { locked || measuring }
     var sourceTitle: String {
         if source.count==1 { return source[0].lastPathComponent }
         return source.isEmpty ? "曲またはフォルダを選択" : "\(source.count) 項目を選択"
@@ -254,14 +349,26 @@ struct SourceScan: Sendable {
         let resolvedAddon=addon ?? ApolloAddon()
         self.addon=resolvedAddon
         setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
-        deHarsh=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarsh") ?? "") ?? .off
-        apollo=resolvedAddon.isInstalled && defaults.bool(forKey:"exportApollo")
-        let savedTarget=defaults.double(forKey:"exportTarget")
-        target=[-14,Self.cdTarget].contains(savedTarget) ? savedTarget : -17.5
-        highpass=defaults.bool(forKey:"exportHighpass")
+        let savedDeHarsh=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarsh") ?? "")
+        let savedStrength=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarshStrength") ?? "")
+        let lastStrength=savedStrength.flatMap { $0 == .off ? nil : $0 }
+            ?? savedDeHarsh.flatMap { $0 == .off ? nil : $0 }
+            ?? Self.defaultDeHarsh
+        deHarshStrength=lastStrength
+        deHarsh=savedDeHarsh ?? Self.defaultDeHarsh
+        let savedApollo=(defaults.object(forKey:"exportApollo") as? NSNumber)?.boolValue ?? false
+        apollo=resolvedAddon.isInstalled && savedApollo
+        let savedTarget=(defaults.object(forKey:"exportTarget") as? NSNumber)?.doubleValue
+        if let savedTarget,[-17.5,Self.defaultTarget,Self.cdTarget].contains(savedTarget) {
+            target=savedTarget
+        } else {
+            target=Self.defaultTarget
+        }
+        highpass=(defaults.object(forKey:"exportHighpass") as? NSNumber)?.boolValue ?? Self.defaultHighpass
         let saved=defaults.string(forKey:"exportFormat") ?? ""
         format=Self.formats.contains(saved) ? saved : "alac"
         masteringMode=MasteringMode(rawValue:defaults.string(forKey:"exportMasteringMode") ?? "") ?? .standard
+        matchSelection=(defaults.object(forKey:"exportMatchSelection") as? NSNumber)?.boolValue ?? Self.defaultMatchSelection
         let fallback=root.appending(path:"output",directoryHint:.isDirectory)
         if let saved=defaults.url(forKey:"masterDestination"),
            !AppDataSafety.isProtectedDestination(saved,addonRoot:resolvedAddon.root,addonFolder:resolvedAddon.folderURL) {
@@ -288,6 +395,9 @@ struct SourceScan: Sendable {
         results=[:]
         outcomes=[:]
         runMode=nil
+        wasCancelled=false
+        runTotal=0
+        runError=nil
         active=[]
         belowTarget=0
         matchedLevel=nil
@@ -298,6 +408,7 @@ struct SourceScan: Sendable {
     func load(_ items:[URL],adding:Bool=false) {
         guard !busy, !items.isEmpty else { return }
         started=true
+        filesRevision += 1
         let previousFiles=adding ? files : []
         let previousSelection=adding ? selected : []
         source=adding ? source+items.filter { !source.contains($0) } : items
@@ -407,6 +518,7 @@ struct SourceScan: Sendable {
         }
         let mode=masteringMode
         runMode=mode
+        runTotal=list.count
         let manager=FileManager.default
         if destination.standardizedFileURL.path == root.appending(path:"output").path {
             do { try manager.createDirectory(at:destination,withIntermediateDirectories:true) }
@@ -471,9 +583,17 @@ struct SourceScan: Sendable {
                         if self.current==original { self.current=self.active.first }
                     }
                 }
-            } catch { issues.append(error.localizedDescription) }
+            } catch {
+                let info=error.localizedDescription
+                runError=info
+                issues.append(info)
+            }
+            wasCancelled=cancelled
             if written.isEmpty { result=nil }
             var summary=(cancelled ? "中止しました　" : "")+"\(written.count) / \(list.count) 曲を書き出しました"
+            if cancelled {
+                summary+="　未処理 \(max(0,list.count-written.count-failures.count)) 曲"
+            }
             if let matchedLevel,!written.isEmpty {
                 summary+=String(format:"　共通 %.1f LUFS",matchedLevel)
             } else if belowTarget>0 { summary+="　目標未満 \(belowTarget) 曲" }
@@ -491,6 +611,9 @@ struct SourceScan: Sendable {
             } else if !failures.isEmpty {
                 summary+="　失敗 \(failures.count) 曲"
             }
+            if let runError {
+                summary+="　処理エラー: \(runError)"
+            }
             message="\(mode.name)　"+summary
         }
     }
@@ -505,8 +628,8 @@ struct SourceScan: Sendable {
         addon.beginInstall()
     }
 
-    func deleteApolloAddon() {
-        guard !busy, !addon.isDownloading else { return }
+    func deleteApolloAddon(queueBusy: Bool = false) {
+        guard !busy, !addon.isDownloading, !queueBusy else { return }
         if AppDataSafety.containsExportedWorks(in:addon.folderURL) {
             message="Apollo フォルダに書き出した作品が含まれるため削除できません。作品を別の場所へ移してください。"
             issues.append(message)
@@ -516,4 +639,38 @@ struct SourceScan: Sendable {
         if !addon.isInstalled { apollo = false }
         reset()
     }
+
+    #if V6_SNAPSHOTS
+    func snapshotApply(
+        matchedLevel:Double? = nil,
+        outcomes:[URL:TrackOutcome] = [:],
+        cancelled:Bool = false,
+        mode:MasteringMode? = nil,
+        runError:String? = nil
+    ) {
+        self.matchedLevel = matchedLevel
+        self.outcomes = outcomes
+        self.wasCancelled = cancelled
+        self.runError = runError
+        self.runMode = mode
+        if mode != nil { self.runTotal = selected.count }
+    }
+    #endif
+    #if ENGINE_TEST
+    func applyCompletionFixture(
+        mode:MasteringMode,
+        cancelled:Bool = false,
+        runError:String? = nil,
+        runTotal:Int,
+        written:[URL:URL]
+    ) {
+        self.runMode = mode
+        self.wasCancelled = cancelled
+        self.runError = runError
+        self.runTotal = runTotal
+        self.written = written
+        self.failures = [:]
+        self.result = written.values.first?.deletingLastPathComponent()
+    }
+    #endif
 }
