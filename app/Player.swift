@@ -7,6 +7,68 @@ enum Storage {
     static let music = URL.musicDirectory.appending(path:"Chika Mastering Lab",directoryHint:.isDirectory)
 }
 
+enum AppDataSafety {
+    private static let exportFolderPattern = #"^\d{4}-\d{2}-\d{2} \d{6} ((自然|強め|最高)補正|補正なし)"#
+
+    static func isProtectedDestination(_ url: URL, addonRoot: URL, addonFolder: URL) -> Bool {
+        let managed = [
+            addonRoot.appending(path:"Library",directoryHint:.isDirectory),
+            addonRoot.appending(path:"analysis",directoryHint:.isDirectory),
+            addonFolder,
+        ]
+        return managed.contains { isSameOrDescendant(url,of:$0) }
+    }
+
+    static func containsExportedWorks(in directory: URL) -> Bool {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey]
+        guard let enumerator = fm.enumerator(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return false }
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: keys) else { continue }
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if values.isRegularFile == true, url.lastPathComponent == "export.json" {
+                return true
+            }
+            if values.isDirectory == true,
+               url.lastPathComponent.range(of:exportFolderPattern,options:.regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isSameOrDescendant(_ candidate: URL, of root: URL) -> Bool {
+        let c = canonical(candidate).path.lowercased()
+        var r = canonical(root).path.lowercased()
+        while r.count > 1, r.hasSuffix("/") { r.removeLast() }
+        return c == r || c.hasPrefix(r + "/")
+    }
+
+    // Resolve symlinks in the existing part of the path so a symlink selected
+    // as the destination cannot point back into a managed app-data folder.
+    private static func canonical(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var existing = url.standardizedFileURL
+        var missing: [String] = []
+        while !fm.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent()
+            if parent.path == existing.path { break }
+            missing.append(existing.lastPathComponent)
+            existing = parent
+        }
+        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        for component in missing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+}
+
 enum DeHarsh: String, CaseIterable, Identifiable, Sendable {
     case off, gentle, medium, strong, extreme
     var id: String { rawValue }

@@ -10,18 +10,19 @@ struct Studio: View {
 
     var body: some View {
         HStack(spacing:0) {
-            VStack(alignment:.leading,spacing:9) {
+            VStack(alignment:.leading,spacing:5) {
                 HStack {
                     Text("マスタリング").font(.system(size:26,weight:.bold))
                     Spacer()
                     Label("原音を保持",systemImage:"lock").font(.subheadline).foregroundStyle(.secondary)
                 }
-                VStack(spacing:9) {
+                VStack(spacing:6) {
                     LocationRow(label:"インプット元",icon:"folder.badge.plus",title:session.sourceTitle,
                                 path:session.sourcePath,action:session.chooseSource)
                     LocationRow(label:"アウトプット先",icon:"square.and.arrow.down",title:session.destination.lastPathComponent,
                                 path:session.destination.path,action:session.chooseDestination)
                 }.disabled(session.busy || session.addon.isDownloading)
+                MasteringModeSettings(session:session)
                 VStack(alignment:.leading,spacing:8) {
                     HStack(alignment:.firstTextBaseline) {
                         Text("補正の強さ").font(.headline)
@@ -31,7 +32,7 @@ struct Studio: View {
                             .buttonStyle(.plain).font(.callout).foregroundStyle(mint)
                             .disabled(session.busy || session.measuring || session.addon.isDownloading || session.isDefault)
                             .opacity(session.isDefault ? 0.45 : 1)
-                            .help("補正・トゲ抜き・Apollo・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
+                            .help("方式・補正・トゲ抜き・Apollo・音量・形式・低域フィルターを初期値に戻します。選んだ曲と保存先はそのままです。")
                     }
                     HStack(spacing:10) {
                         ForEach(Correction.allCases) { style in
@@ -41,7 +42,7 @@ struct Studio: View {
                             }
                         }
                     }.disabled(session.busy || session.addon.isDownloading)
-                    Text(session.setting.advice(deHarsh:session.deHarsh))
+                    Text(session.setting.advice(deHarsh:session.deHarsh,masteringMode:session.masteringMode,apollo:session.apollo,highpass:session.highpass))
                         .font(.subheadline).foregroundStyle(session.setting == .maximum ? Correction.maximum.tint : .secondary)
                 }
                 ApolloSettings(session:session)
@@ -49,7 +50,7 @@ struct Studio: View {
                 Divider().opacity(0.45)
                 DeliverySettings(session:session).disabled(session.busy || session.addon.isDownloading)
                 Spacer(minLength:0)
-                VStack(alignment:.leading,spacing:12) {
+                VStack(alignment:.leading,spacing:8) {
                     if session.busy {
                         HStack {
                             Text(session.stopping ? "停止しています…" : session.phase).font(.headline)
@@ -92,7 +93,7 @@ struct Studio: View {
                                 }.buttonStyle(.plain)
                             }
                             Button { session.start() } label: {
-                                Label(session.result == nil ? "\(session.selected.count) 曲を書き出す" : "もう一度書き出す",systemImage:"square.and.arrow.up")
+                                Label("\(session.masteringMode.name)・\(session.selected.count) 曲を書き出す",systemImage:"square.and.arrow.up")
                                     .font(.system(size:16,weight:.semibold)).frame(maxWidth:.infinity).frame(height:48)
                                     .foregroundStyle(session.result == nil ? Color.black : Color.white)
                                     .background(session.result == nil ? mint : .white.opacity(0.09),in:.rect(cornerRadius:11))
@@ -100,10 +101,11 @@ struct Studio: View {
                                 .opacity(session.canExport ? 1 : 0.42)
                         }
                     }
-                    Text(session.result?.lastPathComponent ?? "日時・補正名・目標音量・形式の付いた新しいフォルダに保存します。")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth:.infinity)
+                    Text(session.result?.path ?? "日時・補正名・目標音量・形式の付いた新しいフォルダに保存します。")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth:.infinity).help(session.result?.path ?? "")
                 }
-            }.padding(.horizontal,30).padding(.vertical,18).frame(maxWidth:.infinity)
+            }.padding(.horizontal,30).padding(.vertical,10).frame(maxWidth:.infinity)
             Divider()
             TrackQueue(session:session).frame(minWidth:300,idealWidth:340,maxWidth:365)
         }
@@ -148,12 +150,37 @@ private struct LocationRow: View {
                 Spacer(minLength:0)
                 Text("選択…").font(.headline).padding(.horizontal,14).padding(.vertical,8)
                     .background(.white.opacity(0.09),in:.rect(cornerRadius:8))
-            }.padding(.horizontal,16).frame(minHeight:74,idealHeight:80,maxHeight:80)
+            }.padding(.horizontal,16).frame(minHeight:64,idealHeight:66,maxHeight:66)
                 .background(.white.opacity(hover ? 0.085 : 0.042),in:.rect(cornerRadius:13))
                 .overlay(RoundedRectangle(cornerRadius:13).stroke(hover ? mint.opacity(0.65) : .white.opacity(0.10)))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover=$0 }.help(path)
         .accessibilityLabel(label+"を選択").accessibilityValue(path)
+    }
+}
+
+private struct MasteringModeSettings: View {
+    @Bindable var session: ExportSession
+    var body: some View {
+        VStack(alignment:.leading,spacing:4) {
+            HStack(alignment:.center,spacing:10) {
+                Text("マスタリング方式").font(.headline)
+                Spacer()
+                Picker("マスタリング方式",selection:$session.masteringMode) {
+                    ForEach(MasteringMode.allCases) { mode in
+                        Text(mode.name).tag(mode)
+                    }
+                }.labelsHidden().pickerStyle(.segmented).frame(width:230).tint(mint)
+            }
+            Text(session.masteringMode.caption)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+        .padding(.horizontal,14).padding(.vertical,8)
+        .background(.white.opacity(0.042),in:.rect(cornerRadius:12))
+        .overlay(RoundedRectangle(cornerRadius:12).stroke(session.masteringMode == .restore ? mint.opacity(0.42) : .white.opacity(0.10)))
+        .disabled(session.busy || session.scanning || session.measuring || session.addon.isDownloading)
+        .help("方式を切り替えても選曲・出力先・補正・Apollo・音量・形式はそのままです。書き出しはボタンを押したときだけ始まります。")
     }
 }
 
@@ -242,7 +269,7 @@ private struct ApolloSettings: View {
             }
             phaseContent
         }
-        .padding(.horizontal,14).padding(.vertical,10)
+        .padding(.horizontal,14).padding(.vertical,8)
         .background(.white.opacity(0.042),in:.rect(cornerRadius:12))
         .overlay(RoundedRectangle(cornerRadius:12).stroke(session.apollo ? mint.opacity(0.42) : .white.opacity(0.10)))
         .onChange(of:session.apollo) { _, _ in session.reset() }
@@ -328,7 +355,7 @@ private struct HarshSetting: View {
             Spacer(minLength:8)
             DeHarshPicker(selection:$session.deHarsh).frame(width:264)
         }
-        .padding(.horizontal,14).padding(.vertical,10)
+        .padding(.horizontal,14).padding(.vertical,8)
         .background(.white.opacity(0.042),in:.rect(cornerRadius:12))
         .overlay(RoundedRectangle(cornerRadius:12).stroke(session.deHarsh == .off ? .white.opacity(0.10) : session.deHarsh.tint.opacity(0.42)))
         .onChange(of:session.deHarsh) { _, _ in session.reset() }
@@ -346,6 +373,10 @@ private struct TrackQueue: View {
                 Text("\(session.selected.count) / \(session.files.count) 曲").font(.callout.monospacedDigit()).foregroundStyle(mint)
             }.padding(.top,24)
             HStack {
+                Button { session.chooseSource(adding:true) } label: {
+                    Label("追加",systemImage:"plus")
+                }.disabled(session.locked)
+                    .help("今のチェックを残して、別の曲やフォルダを追加します。")
                 Button(session.selected.count==session.files.count ? "すべて解除" : "すべて選択") {
                     session.reset()
                     session.selected=session.selected.count==session.files.count ? [] : Set(session.files)
@@ -394,9 +425,16 @@ private struct QueueRow: View {
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         .lineLimit(session.results[url] == nil ? 1 : 2).minimumScaleFactor(0.9)
                         .truncationMode(.middle)
+                    if let outcome=session.outcomes[url] {
+                        Text(outcome.statusLine)
+                            .font(.caption2).foregroundStyle(outcome.failed ? .orange : .secondary)
+                            .lineLimit(2).minimumScaleFactor(0.82)
+                            .truncationMode(.middle)
+                    }
                 }.padding(.leading,4).frame(maxWidth:.infinity,alignment:.leading)
             }.toggleStyle(.checkbox).tint(mint).disabled(session.busy)
-                .help(session.results[url].map { $0 + "\nGR はリミッターがピークを抑えた最大量です。0.1 dB 以上のときに表示します。" } ?? url.path)
+                .help((session.results[url].map { $0 + "\nGR はリミッターがピークを抑えた最大量です。0.1 dB 以上のときに表示します。" } ?? url.path)
+                    + (session.outcomes[url].map { "\n" + $0.statusLine } ?? ""))
             if let saved=session.written[url] {
                 Button { NSWorkspace.shared.activateFileViewerSelecting([saved]) } label: {
                     Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
@@ -414,7 +452,7 @@ private struct QueueRow: View {
 private struct DeliverySettings: View {
     @Bindable var session: ExportSession
     var body: some View {
-        VStack(alignment:.leading,spacing:11) {
+        VStack(alignment:.leading,spacing:7) {
             HStack(spacing:18) {
                 VStack(alignment:.leading,spacing:7) {
                     Text("目標ラウドネス（LUFS）").font(.headline)
@@ -443,12 +481,19 @@ private struct DeliverySettings: View {
                     .toggleStyle(.switch).tint(mint).controlSize(.small)
                     .help("30 Hz のハイパスフィルターで超低域を緩やかに抑えます。")
                 Spacer()
-                Text("ピーク保護を優先し、目標より小さく仕上がる場合があります。")
+                Toggle("選んだ曲の音量を揃える",isOn:$session.matchSelection)
+                    .toggleStyle(.switch).tint(mint).controlSize(.small)
+                    .disabled(session.selected.count<2)
+                    .help("2曲以上の一括書き出しで、ピーク保護後の一番小さい曲に合わせます。")
+                Text(session.matchSelection && session.selected.count>1
+                     ? "目標に届かない曲があれば、全曲をその音量まで下げます。"
+                     : "ピーク保護を優先し、目標より小さく仕上がる場合があります。")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
         .onChange(of:session.format) { session.reset() }
         .onChange(of:session.target) { session.reset() }
+        .onChange(of:session.matchSelection) { session.reset() }
         .onChange(of:session.highpass) { session.reset() }
     }
 }

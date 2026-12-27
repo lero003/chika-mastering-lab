@@ -13,7 +13,7 @@ private enum AppDataDeletion: String, Identifiable {
     }
     var message: String {
         switch self {
-        case .library: "試聴用コピー、比較 WAV、解析情報を削除します。取り込んだ元の音源は残ります。"
+        case .library: "試聴用コピー、比較 WAV、解析情報を削除します。取り込んだ元の音源と、書き出した作品は残ります。"
         case .addon: "Apollo モデルを削除し、AI 帯域復元を OFF に戻します。"
         case .all: "試聴ライブラリと Apollo アドオンを削除します。元の音源と書き出した作品は残ります。"
         }
@@ -25,6 +25,7 @@ struct AppDataManagerView: View {
     let player: Player
     @Bindable var session: ExportSession
     let queue: ImportQueue
+    let preview: NoisePreview
     @Environment(\.dismiss) private var dismiss
     @State private var libraryBytes: Int64?
     @State private var addonBytes: Int64?
@@ -32,7 +33,9 @@ struct AppDataManagerView: View {
     @State private var pending: AppDataDeletion?
     @State private var status = ""
 
-    private var busy: Bool { queue.busy || session.busy || session.addon.isDownloading }
+    private var busy: Bool {
+        queue.busy || session.busy || session.addon.isDownloading || preview.busy || preview.hasRunningJobs
+    }
     private var libraryURLs: [URL] {
         [player.root.appending(path:"Library"), player.root.appending(path:"analysis")]
     }
@@ -71,7 +74,7 @@ struct AppDataManagerView: View {
                 Button("すべて削除…", role:.destructive) { pending = .all }
                     .disabled(busy)
             }.font(.callout)
-            Text("削除しても元の音源と、書き出した作品（\(Storage.music.path)/output）は残ります。")
+            Text("削除しても元の音源と書き出した作品は残ります。保存先にアプリのデータフォルダは指定できません。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal:false,vertical:true)
         }
@@ -147,6 +150,10 @@ struct AppDataManagerView: View {
 
     private func perform(_ kind:AppDataDeletion) {
         guard !busy else { return }
+        if let protection = protectionMessage(for:kind) {
+            status = protection
+            return
+        }
         do {
             switch kind {
             case .library:
@@ -167,6 +174,20 @@ struct AppDataManagerView: View {
         refreshSizes()
     }
 
+    private func protectionMessage(for kind:AppDataDeletion) -> String? {
+        let libraryProtected = (kind == .library || kind == .all) &&
+            libraryURLs.contains(where:AppDataSafety.containsExportedWorks)
+        if libraryProtected {
+            return "試聴ライブラリまたは analysis に書き出した作品が含まれるため、削除しません。作品を別の場所へ移してください。"
+        }
+        let addonProtected = (kind == .addon || kind == .all) &&
+            AppDataSafety.containsExportedWorks(in:session.addon.folderURL)
+        if addonProtected {
+            return "Apollo フォルダに書き出した作品が含まれるため、削除しません。作品を別の場所へ移してください。"
+        }
+        return nil
+    }
+
     private func pruneEmptyDataFolders() {
         let fm = FileManager.default
         let addons = session.addon.folderURL.deletingLastPathComponent()
@@ -178,7 +199,13 @@ struct AppDataManagerView: View {
 
     private func deleteLibrary() throws {
         let fm = FileManager.default
+        if libraryURLs.contains(where:AppDataSafety.containsExportedWorks) {
+            throw NSError(domain:"ChikaMasteringLab",code:1,userInfo:[
+                NSLocalizedDescriptionKey:"書き出した作品が含まれるため、試聴ライブラリを削除できません。",
+            ])
+        }
         if player.playing { player.toggle() }
+        preview.shutdown()
         player.clearLibrary()
         for url in libraryURLs where fm.fileExists(atPath:url.path) {
             try fm.removeItem(at:url)

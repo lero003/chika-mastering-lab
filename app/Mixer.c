@@ -49,7 +49,14 @@ OSStatus mixRender(Mixer *m,uint32_t count,AudioBufferList *audio){
     float level=playing?atomic_load(&m->volume):0;
     for(uint32_t i=0;i<count;i++){
         l[i]=r[i]=0;
-        if(!playing && m->level<0.00001f) continue;
+        if(!playing && m->level<0.00001f){
+            // Silent: keep the weights on the selected version so a later play
+            // (or a B-then-play sequence) never starts with a leak from A.
+            for(int v=0;v<m->tracks;v++) m->weights[v]=(v==target)?1.f:0.f;
+            continue;
+        }
+        if(m->level<0.00001f)
+            for(int v=0;v<m->tracks;v++) m->weights[v]=(v==target)?1.f:0.f;
         if(m->frame>=end || m->frame<begin){
             m->frame=begin; m->level=0;
             if(!loop){atomic_store(&m->playing,0);playing=0;continue;}

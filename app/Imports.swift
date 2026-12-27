@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 struct JobEvent: Decodable, Sendable {
     let kind: String
     var key, name, message: String?
+    var masteringMode, restoreStatus, fallbackReason, apolloInput: String?
+    var apolloRequested, apolloApplied: Bool?
+    var restoreWindows, restoreReducedWindows, restoreForcedOffWindows, restoreSwitches: Int?
     var total, index: Int?
     var progress, lufs, peak, reduction: Double?
 }
@@ -17,7 +20,7 @@ struct ImportJob: Sendable {
              deHarsh: String = "off", comparison: String = "correction",
              reprocess: Bool = false, target: Double = -17.5, highpass: Bool = false, format: String = "alac",
              measureOnly: Bool = false, referenceLUFS: Double? = nil, apollo: Bool = false,
-             libraryRoot: URL? = nil,
+             libraryRoot: URL? = nil, matchSelection: Bool = false, masteringMode: String? = nil,
              publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
@@ -34,6 +37,8 @@ struct ImportJob: Sendable {
             "reprocess":reprocess,"target":target,"highpass":highpass,"format":format]
         payload["referenceLUFS"]=referenceLUFS
         payload["apollo"]=apollo
+        if matchSelection { payload["matchSelection"]=true }
+        if let masteringMode { payload["masteringMode"]=masteringMode }
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {
             try? manager.removeItem(at:request)

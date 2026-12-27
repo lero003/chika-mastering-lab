@@ -23,6 +23,19 @@
 !/tests/*.swift
 !/tests/*.py
 !/tests/*.sh
+!/tests/noise_preview_unit.mm
+!/tests/restore_unit.mm
+# Local-only preview apps and reference-song harnesses stay out of Git.
+/tests/build-noise-preview.sh
+/tests/build-restore-preview.sh
+/tests/check-noise-preview.sh
+/tests/check-restore.sh
+/tests/noise_preview.py
+/tests/noise_preview_standalone.py
+/tests/restore_apollo.py
+/tests/restore_export.py
+/tests/restore_resources.py
+/tests/restore_standalone.py
 __pycache__/
 .DS_Store
 !/codecs.sh

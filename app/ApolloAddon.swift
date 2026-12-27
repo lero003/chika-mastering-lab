@@ -283,7 +283,7 @@ private final class ApolloDownloader: NSObject, URLSessionDownloadDelegate, @unc
 
     /// Removes Addons/Apollo entirely (download, staging file, and installed model).
     func delete() {
-        guard !isDownloading else { return }
+        guard !isDownloading, !AppDataSafety.containsExportedWorks(in:folderURL) else { return }
         do {
             if FileManager.default.fileExists(atPath: folderURL.path) {
                 try FileManager.default.removeItem(at: folderURL)

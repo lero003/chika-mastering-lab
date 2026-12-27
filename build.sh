@@ -20,9 +20,9 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>ChikaLab</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Chika.icns</string>
-<key>CFBundleVersion</key><string>56001</string>
-<key>CFBundleShortVersionString</key><string>5.6.0</string>
-<key>ChikaReleaseVersion</key><string>5.6.0-beta.1</string>
+<key>CFBundleVersion</key><string>57001</string>
+<key>CFBundleShortVersionString</key><string>5.7.0</string>
+<key>ChikaReleaseVersion</key><string>5.7.0-beta.1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 <key>NSHighResolutionCapable</key><true/>
@@ -42,7 +42,7 @@ cp LICENSE "$res/LICENSE.txt"
 } > "$res/THIRD_PARTY.txt"
 xcrun clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -framework Accelerate -framework Foundation engine/Engine.mm -o "$bin/ChikaEngine"
 xcrun clang -std=c11 -O3 -Wall -Wextra -Werror -c app/Mixer.c -o .build/Mixer.o
-xcrun swiftc -swift-version 6 -O -parse-as-library -import-objc-header app/Mixer.h app/*.swift .build/Mixer.o -o "$bin/ChikaLab"
+xcrun swiftc -target "arm64-apple-macosx${MACOSX_DEPLOYMENT_TARGET}" -swift-version 6 -O -parse-as-library -import-objc-header app/Mixer.h app/*.swift .build/Mixer.o -o "$bin/ChikaLab"
 args=(--force --sign "${SIGN_IDENTITY:--}")
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then args+=(--timestamp --options runtime); fi
 for object in "$lib"/* "$bin"/{ffprobe,ffmpeg,ChikaEngine,audiocpp_cli} "$bundle"; do

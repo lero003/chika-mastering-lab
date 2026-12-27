@@ -113,12 +113,47 @@ inline Audio decode(Text path,double seconds){
     require(all_of(x.begin(),x.end(),[](float v){return isfinite(v);}),@"無効な音声サンプルがあります");
     return x;
 }
+// Read one preview interval through the same 48 kHz stereo float conversion as
+// decode(). Both sides of the A/B preview always come from this single result.
+inline Audio decodeRange(Text path,double start,double duration){
+    Audio x;
+    if(duration>0 && duration<=12.01) x.reserve((size_t(duration)+1)*rate*2);
+    runTool(@"ffmpeg",[baseArgs() arrayByAddingObjectsFromArray:@[
+        @"-threads",@"1",@"-protocol_whitelist",@"file",
+        @"-ss",[NSString stringWithFormat:@"%.9f",start],
+        @"-i",path,
+        @"-t",[NSString stringWithFormat:@"%.9f",duration],
+        @"-map",@"0:a:0",@"-ar",@"48000",@"-ac",@"2",@"-f",@"f32le",@"-"]],nullptr,false,&x);
+    return x;
+}
 inline double checkedDuration(Dict info,Dict audio){
     int channels=[audio[@"channels"] intValue];
     require(channels==1||channels==2,@"モノラルまたはステレオの音源を選んでください");
     double duration=[(audio[@"duration"]?:info[@"format"][@"duration"]) doubleValue];
     require(duration<=1800.1,@"30分以内の音源を選んでください");
     return duration;
+}
+// Some ADTS AAC and VBR MP3 headers only give a rough duration. Decode to the
+// null muxer, bounded to 30 minutes, and use the actual 48 kHz frame count.
+inline long long decodedFrameCount(Text path){
+    List args=@[
+        @"-nostdin",@"-v",@"error",@"-xerror",@"-progress",@"pipe:1",
+        @"-protocol_whitelist",@"file",@"-i",path,@"-t",@"1801",
+        @"-map",@"0:a:0",@"-ar",@"48000",@"-ac",@"2",@"-f",@"null",@"-"];
+    NSData *data=runTool(@"ffmpeg",args);
+    Text output=data?[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]:nil;
+    double microseconds=-1;
+    for(Text line in [output componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]){
+        if(![line hasPrefix:@"out_time_us="]) continue;
+        Text value=[line substringFromIndex:12];
+        if([value isEqual:@"N/A"]) continue;
+        double parsed=value.doubleValue;
+        if(std::isfinite(parsed)&&parsed>=0) microseconds=parsed;
+    }
+    require(output&&microseconds>=0,@"音声の長さを確認できません");
+    long long frames=llround(microseconds/1e6*rate);
+    require(frames>0,@"音声の長さを確認できません");
+    return frames;
 }
 struct Source {
     Audio audio;
@@ -201,7 +236,8 @@ struct Output {
     double gain,reduction;
     Audio samples;
 };
-inline Output deliver(Audio x,Text dest,Text fmt,Dict tags,Text art,double target){
+struct LevelAdjustment { double gain, reduction; };
+inline LevelAdjustment prepareLevel(Audio& x,Text fmt,double target){
     bool mp3=[fmt isEqual:@"mp3"];
     double ceiling=mp3?-1.65:-1.2;
     Meter stats=measure(&x);
@@ -225,6 +261,12 @@ inline Output deliver(Audio x,Text dest,Text fmt,Dict tags,Text art,double targe
         double trim=min(target-stats.lufs,ceiling-stats.peak);
         scale(x,trim); gain+=trim;
     }else scale(x,gain);
+    return {gain,reduction};
+}
+inline Output encodeDelivery(Audio x,Text dest,Text fmt,Dict tags,Text art,double target,LevelAdjustment level){
+    auto [gain,reduction]=level;
+    bool mp3=[fmt isEqual:@"mp3"];
+    Meter stats;
     for(int i=0;i<(mp3?3:1);i++){
         encode(x,dest,fmt,tags,art);
         stats=measure(nullptr,dest);
@@ -241,5 +283,9 @@ inline Output deliver(Audio x,Text dest,Text fmt,Dict tags,Text art,double targe
     Audio actual=decode(dest,double(count)/(2*rate));
     require(actual.size()==count&&stats.peak<=-1.1&&stats.lufs>-70&&stats.lufs<=target+.15,@"長さ・音量・ピークの検証に失敗しました");
     return {stats,gain,reduction,std::move(actual)};
+}
+inline Output deliver(Audio x,Text dest,Text fmt,Dict tags,Text art,double target){
+    auto level=prepareLevel(x,fmt,target);
+    return encodeDelivery(std::move(x),dest,fmt,tags,art,target,level);
 }
 }

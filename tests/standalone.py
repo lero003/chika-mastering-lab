@@ -9,10 +9,11 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     subprocess.run(['ditto',app,moved],check=True)
     subprocess.run(['codesign','--verify','--deep','--strict',moved],check=True)
     info=plistlib.loads((moved/'Contents/Info.plist').read_bytes())
-    assert info['CFBundleShortVersionString']=='5.6.0'
+    assert info['CFBundleShortVersionString']=='5.7.0'
     bundle=moved/'Contents'
-    assert info['CFBundleVersion']=='56001'
-    assert info['ChikaReleaseVersion']=='5.6.0-beta.1'
+    assert info['LSMinimumSystemVersion']=='15.0'
+    assert info['CFBundleVersion']=='57001'
+    assert info['ChikaReleaseVersion']=='5.7.0-beta.1'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()
@@ -22,6 +23,9 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
         assert term in notices,term
     tools=bundle/'MacOS'
     assert (tools/'audiocpp_cli').is_file()
+    engine_bytes=(tools/'ChikaEngine').read_bytes()
+    for name in ('CHIKA_TEST_CAPTURE_AUDIO','CHIKA_TEST_RESTORE_FAIL','CHIKA_TEST_STANDARD_FAIL'):
+        assert name.encode() not in engine_bytes, name
     assert not (bundle/'Frameworks/libomp.dylib').exists(), 'unused libomp must not be bundled'
     assert not list(moved.rglob('*.gguf')), 'Apollo model must not be bundled'
     subprocess.run([tools/'audiocpp_cli','--version'],env={'PATH':''},check=True,capture_output=True,timeout=60)
@@ -31,6 +35,9 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
         assert path.suffix.lower() not in {'.m4a','.flac','.wav','.mp3','.py','.pyc','.json','.jpg','.png'}
         assert all(t not in path.read_bytes() for t in (b'/Users/',b'/opt/homebrew/',b'/.venv/',b'/tmp/chika-codec.',b'/tmp/chika-apollo.'))
         if path.parent.name in ('Frameworks','MacOS'):
+            build=subprocess.check_output(['xcrun','vtool','-show-build',path],text=True)
+            minimums=[line.split()[1] for line in build.splitlines() if line.strip().startswith('minos ')]
+            assert minimums and all(tuple(map(int,v.split('.'))) <= (15,0,0) for v in minimums), (path,minimums)
             libs=subprocess.check_output(['otool','-L',path],text=True).splitlines()[1:]
             assert all(s.strip().startswith(('/usr/lib/','/System/Library/','@executable_path/../Frameworks/','@rpath/')) for s in libs),libs
     paths=[]
@@ -66,6 +73,10 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
         saved=[r for r in rows if r['kind']=='saved']
         assert len(saved)==2 and saved[0]['key']!=saved[1]['key'],rows
         assert sum(r['kind']=='failed' for r in rows)==1
+        manifest=json.loads((Path(saved[0]['key']).parent/'export.json').read_text())
+        sources=[t['source'] for t in manifest['tracks']]
+        assert sources==['曲.wav','曲.wav','broken.mp3'],sources
+        assert all(not os.path.isabs(source) and source==Path(source).name for source in sources),sources
         for row in saved:
             f=Path(row['key'])
             assert f'最高補正 -14 LUFS {fmt.upper()}' in f.parent.name
@@ -97,6 +108,40 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     assert 3<limited['reduction']<=8 and limited['peak']<=-1.1 and abs(limited['lufs']+10)<=.2,limited
     assert not (root/'Library').exists()
     print('PASS CD targets in four formats and fractional reference level')
+    rows=invoke(paths=[str(damaged),str(damaged)],target=-14,matchSelection=True)
+    kinds=[r['kind'] for r in rows]
+    assert kinds.count('failed')==2 and 'matched' not in kinds and 'saved' not in kinds,rows
+    assert not list(root.rglob('.working-*')), 'failed selection left temporary folders'
+    print('PASS failed selection emits no matched event or shared loudness target')
+    # Cancel restore after the first saved track: untouched tracks must still
+    # carry the requested mode and Apollo flag in export.json.
+    long=root/'long.wav'
+    one=b''.join(struct.pack('<hh',int(4000*math.sin(2*math.pi*440*k/48000)),
+                            int(4000*math.sin(2*math.pi*440*k/48000))) for k in range(48000))
+    with wave.open(str(long),'wb') as out:
+        out.setparams((2,2,48000,0,'NONE',''))
+        out.writeframes(one*20)
+    cancel_request=root/'cancel-request.json'
+    cancel_request.write_text(json.dumps(dict(
+        root=str(root),paths=[str(long)]*12,destination=str(root),preset='none',
+        format='alac',target=-14,highpass=False,masteringMode='restore')))
+    marker=cancel_request.with_suffix('.cancel')
+    proc=subprocess.Popen([str(tools/'ChikaEngine'),str(cancel_request)],env={'PATH':'','HOME':tmp},
+                          cwd=root,text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    rows=[]; cancelled=False
+    for line in proc.stdout:
+        row=json.loads(line); rows.append(row)
+        if row['kind']=='saved' and not cancelled:
+            marker.write_bytes(b'')
+            cancelled=True
+    assert proc.wait(timeout=120)==0 and cancelled, rows[-5:]
+    assert rows[-1]['kind']=='stopped', rows[-5:]
+    start=next(r for r in rows if r['kind']=='start')
+    manifest=json.loads((Path(start['key'])/'export.json').read_text())
+    not_processed=[t for t in manifest['tracks'] if t['status']=='notProcessed']
+    assert not_processed, manifest
+    assert all(t['masteringMode']=='restore' and t['apolloRequested'] is False for t in manifest['tracks']), manifest
+    print('PASS canceled restore records requested mode for untouched tracks')
     rows=invoke(paths=[paths[0],paths[0]],destination='')
     assert [r['kind'] for r in rows if r['kind']!='progress']==['start','added','skip','done'],rows
     song=json.loads(next(root.glob('Library/*/song.json')).read_text())

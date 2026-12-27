@@ -136,7 +136,9 @@ def test_export(tmp):
     output = Path(saved["key"])
     assert "・帯域復元" in output.parent.name, output
     assert digest(source) == original, "the original source changed"
-    assert [p.name for p in output.parent.iterdir()] == [output.name]
+    assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, "export.json"])
+    manifest = json.loads((output.parent / "export.json").read_text())
+    assert manifest["masteringMode"] == "standard" and manifest["apollo"] is True
     assert not list(out.glob(".working-*")) and not list(root.rglob("apollo-*.wav"))
     messages = [row.get("message", "") for row in rows if row["kind"] == "progress"]
     assert any("帯域を復元中（Apollo） 0 / 2 チャンク" in m for m in messages), messages
