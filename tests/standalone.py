@@ -12,8 +12,8 @@ with tempfile.TemporaryDirectory(prefix='Chika 移動 ') as tmp:
     assert info['CFBundleShortVersionString']=='6.1.0'
     bundle=moved/'Contents'
     assert info['LSMinimumSystemVersion']=='15.0'
-    assert info['CFBundleVersion']=='61001'
-    assert info['ChikaReleaseVersion']=='6.1.0-beta.1'
+    assert info['CFBundleVersion']=='61002'
+    assert info['ChikaReleaseVersion']=='6.1.0-beta.2'
     license_text=(Path(__file__).resolve().parents[1]/'LICENSE').read_bytes()
     assert (bundle/'Resources/LICENSE.txt').read_bytes()==license_text
     notices=(bundle/'Resources/THIRD_PARTY.txt').read_bytes()

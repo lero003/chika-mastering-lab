@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 @main struct StudioSnapshots {
@@ -30,6 +31,10 @@ import SwiftUI
         try await captureAllFailed(output:output, root:root)
         try await captureSettings(output:output, root:root)
         try await captureIntraTrack(output:output, root:root)
+        try await captureAdditionalOptions(output:output, root:root)
+        try await captureTrackDetailStates(output:output, root:root)
+        try await captureResultDetailSizes(output:output, root:root)
+        try await captureSummaryCounts(output:output, root:root)
         let required = [
             "v6-four-pane-1440x900.png",
             "v6-three-pane-1120x820.png",
@@ -45,11 +50,27 @@ import SwiftUI
             "v6-settings-650x650.png",
             "v6-intra-track-1020x740.png",
             "v6-intra-track-1440x900.png",
+            "v6-additional-options-1020x740.png",
+            "v6-additional-options-1440x900.png",
+            "v6-summary-0-1020x740.png",
+            "v6-summary-0-1440x900.png",
+            "v6-summary-5-1020x740.png",
+            "v6-summary-5-1440x900.png",
+            "v6-summary-7-1020x740.png",
+            "v6-summary-7-1440x900.png",
+            "v6-track-detail-partial.png",
+            "v6-track-detail-all-skipped.png",
+            "v6-track-detail-failed.png",
+            "v6-track-detail-old-record.png",
+            "v6-track-detail-long-title.png",
+            "v6-result-detail-1020x740.png",
+            "v6-result-detail-1440x900.png",
         ]
         for name in required {
             let url = output.appending(path:name)
             let values = try url.resourceValues(forKeys:[.fileSizeKey])
-            precondition((values.fileSize ?? 0) > 20_000,"snapshot \(name) was unexpectedly small or blank")
+            let minimum = name.hasPrefix("v6-track-detail-") ? 10_000 : 20_000
+            precondition((values.fileSize ?? 0) > minimum,"snapshot \(name) was unexpectedly small or blank")
         }
         print("PASS v6 offscreen snapshots written to \(output.path)")
     }
@@ -229,16 +250,357 @@ import SwiftUI
                    size:CGSize(width:1440, height:900), to:output.appending(path:"v6-intra-track-1440x900.png"))
     }
 
-    @MainActor static func rootView(session:ExportSession, metadata:TrackMetadataStore, width:CGFloat, height:CGFloat, title:String) -> some View {
+    @MainActor static func captureAdditionalOptions(output:URL, root:URL) async throws {
+        let compact = makeFixture(root:root, name:"additional-options-compact", mode:.restore)
+        compact.session.sideClarity = true
+        compact.session.upperSide = true
+        compact.session.preserveAir = true
+        compact.session.presence = true
+        compact.session.body = true
+        try render(rootView(session:compact.session, metadata:compact.metadata, width:1020, height:740,
+                            title:"追加オプション・最小幅", expandRestoreOptions:true),
+                   size:CGSize(width:1020, height:740), to:output.appending(path:"v6-additional-options-1020x740.png"))
+        let wide = makeFixture(root:root, name:"additional-options-wide", mode:.restore)
+        wide.session.sideClarity = true
+        wide.session.upperSide = true
+        wide.session.preserveAir = true
+        wide.session.presence = true
+        wide.session.body = true
+        try render(rootView(session:wide.session, metadata:wide.metadata, width:1440, height:900,
+                            title:"追加オプション・4ペイン", expandRestoreOptions:true),
+                   size:CGSize(width:1440, height:900), to:output.appending(path:"v6-additional-options-1440x900.png"))
+    }
+
+    static func outcome(_ json: [String:Any], failed: Bool = false) -> TrackOutcome {
+        let data = try! JSONSerialization.data(withJSONObject: json)
+        let event = try! JSONDecoder().decode(JobEvent.self, from: data)
+        return TrackOutcome(event: event, fallbackMode: .restore, failed: failed)
+    }
+
+    static func partialOutcome() -> TrackOutcome {
+        outcome([
+            "kind":"saved", "masteringMode":"restore", "restoreStatus":"reduced",
+            "apolloRequested":true, "apolloApplied":true, "apolloInferenceExecuted":true,
+            "restoreOptions":[
+                "sideClarity":[
+                    "requested":true, "applied":true, "reason":"applied", "reasonText":"適用",
+                    "appliedBlockCount":18, "appliedSeconds":72.0,
+                    "changedSeconds":73.136, "changedStartSeconds":59.885,
+                    "changedEndSeconds":252.116,
+                    "ranges":[
+                        ["startSeconds":63.886, "endSeconds":72.116,
+                         "influenceStartSeconds":63.636, "influenceEndSeconds":72.366,
+                         "targetBands":["4-8","8-12"]],
+                        ["startSeconds":103.885, "endSeconds":136.115,
+                         "influenceStartSeconds":103.635, "influenceEndSeconds":136.365,
+                         "targetBands":["4-8"]],
+                        ["startSeconds":191.885, "endSeconds":216.116,
+                         "influenceStartSeconds":191.635, "influenceEndSeconds":216.366,
+                         "targetBands":["4-8","8-12"]],
+                    ],
+                    "combined":[
+                        "applied":true, "changedSeconds":73.136,
+                        "changedStartSeconds":59.885, "changedEndSeconds":252.116,
+                        "influenceSeconds":74.5
+                    ],
+                    "basePathApplied":true, "stemPathApplied":true,
+                    "scope":"2mix-base",
+                    "metricScope":"base-path-only; stem ranges are in stemRepair",
+                    "stemPath":[
+                        "applied":true, "reason":"applied", "reasonText":"適用",
+                        "scope":"stem-instrumental", "appliedSeconds":84.0,
+                        "changedSeconds":84.91,
+                        "ranges":[
+                            ["startSeconds":64.0, "endSeconds":72.0],
+                            ["startSeconds":104.0, "endSeconds":136.0],
+                            ["startSeconds":192.0, "endSeconds":216.0],
+                            ["startSeconds":232.0, "endSeconds":252.0],
+                        ]
+                    ]
+                ],
+                "presence":[
+                    "requested":true, "applied":true, "reason":"applied", "reasonText":"適用",
+                    "appliedBlockCount":5, "appliedSeconds":20.0,
+                    "changedSeconds":20.463, "changedStartSeconds":119.883,
+                    "changedEndSeconds":236.117,
+                    "ranges":[
+                        ["startSeconds":120.0, "endSeconds":124.0,
+                         "influenceStartSeconds":119.75, "influenceEndSeconds":124.25,
+                         "targetBands":["2-4.5"]],
+                        ["startSeconds":232.0, "endSeconds":236.0,
+                         "influenceStartSeconds":231.75, "influenceEndSeconds":236.25,
+                         "targetBands":["2-4.5"]],
+                    ],
+                    "combined":[
+                        "applied":true, "changedSeconds":73.136,
+                        "changedStartSeconds":59.885, "changedEndSeconds":252.116
+                    ],
+                    "basePathApplied":true, "stemPathApplied":true,
+                    "scope":"2mix-base",
+                    "metricScope":"base-path-only; stem ranges are in stemRepair",
+                    "stemPath":[
+                        "applied":true, "reason":"applied", "reasonText":"適用",
+                        "scope":"stem-instrumental", "appliedSeconds":20.0,
+                        "changedSeconds":20.463,
+                        "ranges":[
+                            ["startSeconds":120.0, "endSeconds":136.0],
+                            ["startSeconds":232.0, "endSeconds":236.0],
+                        ]
+                    ]
+                ],
+                "upperSide":[
+                    "requested":true, "applied":true, "reason":"applied", "reasonText":"適用",
+                    "appliedBlockCount":19, "appliedSeconds":76.0,
+                    "changedSeconds":76.2, "changedStartSeconds":103.6,
+                    "changedEndSeconds":216.4,
+                    "ranges":[
+                        ["startSeconds":103.9, "endSeconds":136.1,
+                         "influenceStartSeconds":103.65, "influenceEndSeconds":136.35,
+                         "targetBands":["12-20"]],
+                        ["startSeconds":191.9, "endSeconds":216.1,
+                         "influenceStartSeconds":191.65, "influenceEndSeconds":216.35,
+                         "targetBands":["12-20"]],
+                    ]
+                    ,"basePathApplied":true, "stemPathApplied":false,
+                    "scope":"2mix-base", "metricScope":"base-path-only"
+                ],
+                "preserveAir":[
+                    "requested":true, "applied":false, "reason":"high-band-not-deficient",
+                    "reasonText":"高域は不足しておらず、固定ローパスの緩和は不要",
+                    "cutoffBeforeHz":16000, "cutoffAfterHz":16000, "cutoffCandidateHz":18500
+                ],
+                "body":[
+                    "requested":true, "applied":false, "reason":"not-thin",
+                    "reasonText":"150〜350 Hzの不足が曲全体で継続していない"
+                ],
+                "localizedApollo":[
+                    "requested":true, "applied":true, "reason":"applied",
+                    "reasonText":"Apolloの補完を欠けた帯域に適用",
+                    "inferenceExecuted":true, "candidateSeconds":44.512,
+                    "mixedSeconds":1.995, "changedSeconds":2.494,
+                    "maximumMixWeight":1.0, "selectedRangeCount":1,
+                    "ranges":[
+                        ["startSeconds":157.440, "endSeconds":159.435,
+                         "influenceStartSeconds":157.190, "influenceEndSeconds":159.685,
+                         "targetBands":["8-12"]]
+                    ]
+                ],
+                "stemRepair":[
+                    "requested":true, "applied":true, "reason":"applied", "reasonText":"適用",
+                    "inferenceExecuted":true, "adoptionRangeCount":4,
+                    "adoptionSeconds":84.923, "changedSeconds":88.899,
+                    "changedFromBaseSeconds":84.681, "instrumentalToneApplied":true,
+                    "instrumentalToneSeconds":20.0, "inputFrames":12456960,
+                    "vocalFrames":12456960, "instrumentalFrames":12456960,
+                    "alignedFrames":12456960,
+                    "adoptionRanges":[
+                        ["startSeconds":63.886, "endSeconds":72.116,
+                         "influenceStartSeconds":63.886, "influenceEndSeconds":72.116,
+                         "fadeSeconds":0.05],
+                        ["startSeconds":103.885, "endSeconds":136.115,
+                         "influenceStartSeconds":103.885, "influenceEndSeconds":136.115,
+                         "fadeSeconds":0.05],
+                        ["startSeconds":191.885, "endSeconds":216.116,
+                         "influenceStartSeconds":191.885, "influenceEndSeconds":216.116,
+                         "fadeSeconds":0.05],
+                        ["startSeconds":231.884, "endSeconds":252.116,
+                         "influenceStartSeconds":231.884, "influenceEndSeconds":252.116,
+                         "fadeSeconds":0.05],
+                    ],
+                    "instrumentalTone":[
+                        "applied":true, "appliedSeconds":20.0,
+                        "ranges":[
+                            ["startSeconds":195.9, "endSeconds":215.9,
+                             "influenceStartSeconds":195.65, "influenceEndSeconds":216.15,
+                             "targetBands":["2-4.5"]]
+                        ]
+                    ]
+                ]
+            ]
+        ])
+    }
+
+    @MainActor static func captureTrackDetailStates(output:URL, root:URL) async throws {
+        let partial = partialOutcome()
+        let partialTarget = TrackDetailTarget(
+            url:URL(fileURLWithPath:"/Users/Shared/Music/08.夜を使い切るまで.flac"),
+            title:"08 夜を使い切るまで", outcome:partial, failure:nil)
+        try render(TrackDetailSheet(target:partialTarget),
+                   size:CGSize(width:600, height:620),
+                   to:output.appending(path:"v6-track-detail-partial.png"))
+
+        let skipped = outcome([
+            "kind":"saved", "masteringMode":"restore", "restoreStatus":"off",
+            "apolloRequested":true, "apolloApplied":false, "apolloInferenceExecuted":true,
+            "restoreOptions":[
+                "localizedApollo":[
+                    "requested":true, "applied":false, "reason":"narrowband-peak",
+                    "reasonText":"Apolloで解析しましたが、細い音が強くなりすぎるため、補完は使いませんでした",
+                    "inferenceExecuted":true, "candidateSeconds":40.011,
+                    "mixedSeconds":0.0, "changedSeconds":0.0,
+                    "candidateRangeCount":12
+                ],
+                "preserveAir":[
+                    "requested":true, "applied":false, "reason":"high-band-not-deficient",
+                    "reasonText":"高域は不足しておらず、固定ローパスの緩和は不要",
+                    "cutoffBeforeHz":16000, "cutoffAfterHz":16000, "cutoffCandidateHz":18500
+                ],
+                "body":[
+                    "requested":true, "applied":false, "reason":"not-thin",
+                    "reasonText":"150〜350 Hzの不足が曲全体で継続していない"
+                ]
+            ]
+        ])
+        try render(TrackDetailSheet(target:TrackDetailTarget(
+            url:URL(fileURLWithPath:"/Users/Shared/Music/07.flac"),
+            title:"07. 朝刊が届く前に", outcome:skipped, failure:nil)),
+            size:CGSize(width:600, height:620),
+            to:output.appending(path:"v6-track-detail-all-skipped.png"))
+
+        let failed = outcome([
+            "kind":"failed", "message":"書き出し先に空き容量がありません",
+            "masteringMode":"restore", "restoreStatus":"failed",
+            "restoreOptions":[
+                "sideClarity":[
+                    "requested":true, "applied":true, "reason":"applied", "reasonText":"適用",
+                    "appliedSeconds":16.0, "changedSeconds":16.0
+                ]
+            ]
+        ], failed:true)
+        try render(TrackDetailSheet(target:TrackDetailTarget(
+            url:URL(fileURLWithPath:"/Users/Shared/Music/10.flac"),
+            title:"10. 月の舟", outcome:failed,
+            failure:"書き出し先に空き容量がありません")),
+            size:CGSize(width:600, height:620),
+            to:output.appending(path:"v6-track-detail-failed.png"))
+
+        let old = outcome([
+            "kind":"saved", "masteringMode":"restore", "restoreStatus":"off",
+            "apolloRequested":false, "apolloApplied":false
+        ])
+        try render(TrackDetailSheet(target:TrackDetailTarget(
+            url:URL(fileURLWithPath:"/Users/Shared/Music/03.flac"),
+            title:"03. 夜明けの電車", outcome:old, failure:nil)),
+            size:CGSize(width:600, height:620),
+            to:output.appending(path:"v6-track-detail-old-record.png"))
+
+        let longTitle = String(repeating:"とても長い曲名を確認するためのタイトル　", count:6) + "08"
+        try render(TrackDetailSheet(target:TrackDetailTarget(
+            url:URL(fileURLWithPath:"/Users/Shared/Music/long.flac"),
+            title:longTitle, outcome:partial, failure:nil)),
+            size:CGSize(width:600, height:620),
+            to:output.appending(path:"v6-track-detail-long-title.png"))
+    }
+
+    @MainActor static func captureResultDetailSizes(output:URL, root:URL) async throws {
+        for size in [CGSize(width:1020, height:740), CGSize(width:1440, height:900)] {
+            let fixture = makeFixture(root:root, name:"result-detail-\(Int(size.width))", mode:.restore)
+            let s = fixture.session
+            s.sideClarity = true
+            s.upperSide = true
+            s.preserveAir = true
+            s.presence = true
+            s.body = true
+            let tracks = Array(s.files.prefix(3))
+            s.selected = Set(tracks)
+            let folder = URL(fileURLWithPath:"/Users/Shared/Music/2026-12-28 210000 自然補正 -14 LUFS ALAC・リストア β・追加5項目")
+            s.result = folder
+            s.message = "リストア β　3 / 3 曲を書き出しました　共通 −14.0 LUFS"
+            s.progress = 1
+            var outcomes: [URL:TrackOutcome] = [:]
+            var written: [URL:URL] = [:]
+            for (index, url) in tracks.enumerated() {
+                written[url] = folder.appending(path:"0\(index + 1).m4a")
+                s.results[url] = "-14.0 LUFS · -1.2 dBTP"
+                outcomes[url] = partialOutcome()
+            }
+            s.snapshotApply(matchedLevel:-14.0, outcomes:outcomes, mode:.restore)
+            s.written = written
+            try render(rootView(session:s, metadata:fixture.metadata,
+                                width:size.width, height:size.height, title:"曲別補正内容"),
+                       size:size,
+                       to:output.appending(path:"v6-result-detail-\(Int(size.width))x\(Int(size.height)).png"))
+        }
+    }
+
+    @MainActor static func makeInstalledAddons(root:URL) async -> (ApolloAddon, StemAddon) {
+        let apolloData = Data(repeating:0x31, count:4096)
+        let stemData = Data(repeating:0x72, count:4096)
+        let apolloRoot = root.appending(path:"summary-models", directoryHint:.isDirectory)
+        let apolloFolder = apolloRoot.appending(path:"Addons/Apollo", directoryHint:.isDirectory)
+        let stemFolder = apolloRoot.appending(path:"Addons/Stems", directoryHint:.isDirectory)
+        try? FileManager.default.createDirectory(at:apolloFolder, withIntermediateDirectories:true)
+        try? FileManager.default.createDirectory(at:stemFolder, withIntermediateDirectories:true)
+        let apolloFile = apolloFolder.appending(path:"apollo-orig.gguf")
+        let stemFile = stemFolder.appending(path:"bs-roformer-ep368-q8_0.gguf")
+        try? apolloData.write(to:apolloFile)
+        try? stemData.write(to:stemFile)
+        func digest(_ data:Data) -> String {
+            SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+        }
+        let apolloSpec = ApolloAddonSpec(
+            downloadURL:URL(string:"https://example.invalid/apollo.gguf")!,
+            byteCount:Int64(apolloData.count), sha256:digest(apolloData))
+        let stemSpec = StemAddonSpec(
+            downloadURL:URL(string:"https://example.invalid/stem.gguf")!,
+            byteCount:Int64(stemData.count), sha256:digest(stemData))
+        let addon = ApolloAddon(root:apolloRoot, spec:apolloSpec)
+        let stem = StemAddon(root:apolloRoot, spec:stemSpec)
+        await stem.waitForVerification()
+        precondition(addon.isInstalled && stem.isInstalled)
+        return (addon, stem)
+    }
+
+    @MainActor static func captureSummaryCounts(output:URL, root:URL) async throws {
+        let models = await makeInstalledAddons(root:root)
+        for (count, size, tag) in [
+            (0, CGSize(width:1020, height:740), "1020x740"),
+            (0, CGSize(width:1440, height:900), "1440x900"),
+            (5, CGSize(width:1020, height:740), "1020x740"),
+            (5, CGSize(width:1440, height:900), "1440x900"),
+            (7, CGSize(width:1020, height:740), "1020x740"),
+            (7, CGSize(width:1440, height:900), "1440x900"),
+        ] {
+            let fixture:Fixture
+            if count == 0 || count == 5 {
+                fixture = makeFixture(root:root, name:"summary-\(count)-\(tag)", mode:.restore)
+            } else {
+                fixture = makeFixture(root:root, name:"summary-7-\(tag)", mode:.restore,
+                                      addon:models.0, stemAddon:models.1)
+            }
+            let session = fixture.session
+            if count >= 5 {
+                session.sideClarity = true
+                session.upperSide = true
+                session.preserveAir = true
+                session.presence = true
+                session.body = true
+            }
+            if count == 7 {
+                session.apollo = true
+                session.localizedApollo = true
+                session.stemRepair = true
+            }
+            precondition(session.activeRestoreOptionCount == count,
+                         "expected \(count) active options, got \(session.activeRestoreOptionCount)")
+            let name = "v6-summary-\(count)-\(tag).png"
+            try render(rootView(session:session, metadata:fixture.metadata,
+                                width:size.width, height:size.height, title:"今回の設定 \(count)件"),
+                       size:size, to:output.appending(path:name))
+        }
+    }
+
+    @MainActor static func rootView(session:ExportSession, metadata:TrackMetadataStore, width:CGFloat, height:CGFloat, title:String,
+                                    expandRestoreOptions:Bool = false) -> some View {
         VStack(spacing:0) {
             ChikaTopBar(
                 compare:.constant(false),
                 busy:session.busy,
-                version:"6.1.0-beta.1",
+                version:"6.1.0-beta.2",
                 openSettings:{}
             )
             Rectangle().fill(ChikaTheme.border.opacity(0.9)).frame(height:1)
-            Studio(session:session, metadata:metadata)
+            Studio(session:session, metadata:metadata, expandRestoreOptions:expandRestoreOptions)
         }
         .frame(width:width, height:height)
         .background(ChikaTheme.canvas)
@@ -290,11 +652,14 @@ import SwiftUI
         let metadata: TrackMetadataStore
     }
 
-    @MainActor static func makeFixture(root:URL, name:String, mode:MasteringMode) -> Fixture {
+    @MainActor static func makeFixture(root:URL, name:String, mode:MasteringMode,
+                                       addon:ApolloAddon? = nil,
+                                       stemAddon:StemAddon? = nil) -> Fixture {
         let defaults = UserDefaults(suiteName:defaultsSuiteName)!
         defaults.removePersistentDomain(forName:defaultsSuiteName)
         let addonRoot = root.appending(path:"isolated-\(name)", directoryHint:.isDirectory)
-        let session = ExportSession(root:root, defaults:defaults, addon:ApolloAddon(root:addonRoot))
+        let session = ExportSession(root:root, defaults:defaults,
+            addon:addon ?? ApolloAddon(root:addonRoot), stemAddon:stemAddon)
         let base = URL(fileURLWithPath:"/Users/hotaru/Music/夜明けのアルバム")
         let names = [
             ("01 薄明.m4a", "ALAC", 268.0, "ALAC"),

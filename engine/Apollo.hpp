@@ -28,7 +28,8 @@ inline int expectedApolloRuns(Text wav){
 // and the child is always reaped before returning/raising a stop.
 inline int runApolloCli(Text executable,List arguments,Text errorLog,
                         const std::function<bool()>& isStopped,
-                        const std::function<void(int)>& onRuns){
+                        const std::function<void(int)>& onRuns,
+                        Text launchLabel=@"AI 帯域復元（Apollo）"){
     NSTask *p=[NSTask new];
     p.executableURL=[NSURL fileURLWithPath:executable];
     p.arguments=arguments;
@@ -40,7 +41,8 @@ inline int runApolloCli(Text executable,List arguments,Text errorLog,
     NSFileHandle *error=[NSFileHandle fileHandleForWritingAtPath:errorLog];
     p.standardError=error;
     NSError *launchError=nil;
-    require([p launchAndReturnError:&launchError],@"AI 帯域復元（Apollo）の実行ファイルを起動できません");
+    require([p launchAndReturnError:&launchError],
+            [NSString stringWithFormat:@"%@の実行ファイルを起動できません",launchLabel]);
     [error closeFile];
     int fd=pipe.fileHandleForReading.fileDescriptor;
     fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);

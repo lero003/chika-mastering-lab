@@ -2,12 +2,13 @@ import AppKit
 import SwiftUI
 
 private enum AppDataDeletion: String, Identifiable {
-    case library, addon, all
+    case library, addon, stem, all
     var id: String { rawValue }
     var title: String {
         switch self {
         case .library: "試聴ライブラリを削除"
         case .addon: "Apollo アドオンを削除"
+        case .stem: "2ステム補正アドオンを削除"
         case .all: "すべて削除"
         }
     }
@@ -15,7 +16,8 @@ private enum AppDataDeletion: String, Identifiable {
         switch self {
         case .library: "試聴用コピー、比較 WAV、解析情報を削除します。取り込んだ元の音源と、書き出した作品は残ります。"
         case .addon: "Apollo モデルを削除し、AI 帯域復元を OFF に戻します。"
-        case .all: "試聴ライブラリと Apollo アドオンを削除します。元の音源と書き出した作品は残ります。"
+        case .stem: "BS-RoFormer モデルを削除し、「歌と伴奏を分けて補正」を OFF に戻します。"
+        case .all: "試聴ライブラリと追加アドオン（Apollo・BS-RoFormer）を削除します。元の音源と書き出した作品は残ります。"
         }
     }
 }
@@ -29,12 +31,14 @@ struct AppDataManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var libraryBytes: Int64?
     @State private var addonBytes: Int64?
+    @State private var stemAddonBytes: Int64?
     @State private var measuring = false
     @State private var pending: AppDataDeletion?
     @State private var status = ""
 
     private var busy: Bool {
-        queue.busy || session.busy || session.addon.isDownloading || preview.busy || preview.hasRunningJobs
+        queue.busy || session.busy || session.addon.isDownloading
+            || session.stemAddon.isDownloading || preview.busy || preview.hasRunningJobs
     }
     private var libraryURLs: [URL] {
         [player.root.appending(path:"Library"), player.root.appending(path:"analysis")]
@@ -66,6 +70,13 @@ struct AppDataManagerView: View {
                 present:{ reveal([session.addon.folderURL]) },
                 delete:{ pending = .addon }
             )
+            dataRow(
+                title:"2ステム補正アドオン",
+                detail:"BS-RoFormer ep368 Q8_0 モデル（\(format(session.stemAddon.spec.byteCount))）",
+                bytes:stemAddonBytes,
+                present:{ reveal([session.stemAddon.folderURL]) },
+                delete:{ pending = .stem }
+            )
             Divider()
             HStack {
                 if measuring { ProgressView().controlSize(.small); Text("容量を計算中…").foregroundStyle(.secondary) }
@@ -83,6 +94,7 @@ struct AppDataManagerView: View {
         .frame(minHeight:390)
         .onAppear { refreshSizes() }
         .onChange(of:session.addon.isInstalled) { _, _ in refreshSizes() }
+        .onChange(of:session.stemAddon.isInstalled) { _, _ in refreshSizes() }
         .confirmationDialog(
             "削除しますか？",
             isPresented:Binding(get:{pending != nil},set:{ if !$0 { pending=nil } }),
@@ -137,13 +149,15 @@ struct AppDataManagerView: View {
     private func refreshSizes() {
         let library = libraryURLs
         let addon = session.addon.folderURL
+        let stemAddon = session.stemAddon.folderURL
         measuring = true
         Task {
             let measured = await Task.detached(priority:.utility) {
-                (directoryTotal(of:library), directoryTotal(of:[addon]))
+                (directoryTotal(of:library), directoryTotal(of:[addon]), directoryTotal(of:[stemAddon]))
             }.value
             libraryBytes = measured.0
             addonBytes = measured.1
+            stemAddonBytes = measured.2
             measuring = false
         }
     }
@@ -162,10 +176,17 @@ struct AppDataManagerView: View {
             case .addon:
                 session.deleteApolloAddon()
                 status = session.addon.isInstalled ? "アドオンを削除できませんでした。" : "Apollo アドオンを削除しました。"
+            case .stem:
+                session.deleteStemAddon()
+                status = session.stemAddon.isInstalled ? "2ステム補正アドオンを削除できませんでした。" : "2ステム補正アドオンを削除しました。"
             case .all:
                 try deleteLibrary()
                 session.deleteApolloAddon()
-                status = session.addon.isInstalled ? "試聴ライブラリは削除しましたが、アドオンを削除できませんでした。" : "試聴ライブラリと Apollo アドオンを削除しました。"
+                session.deleteStemAddon()
+                let failed = session.addon.isInstalled || session.stemAddon.isInstalled
+                status = failed
+                    ? "試聴ライブラリは削除しましたが、追加アドオンの一部を削除できませんでした。"
+                    : "試聴ライブラリと追加アドオンを削除しました。"
             }
         } catch {
             status = "削除できませんでした: \(error.localizedDescription)"
@@ -184,6 +205,11 @@ struct AppDataManagerView: View {
             AppDataSafety.containsExportedWorks(in:session.addon.folderURL)
         if addonProtected {
             return "Apollo フォルダに書き出した作品が含まれるため、削除しません。作品を別の場所へ移してください。"
+        }
+        let stemProtected = (kind == .stem || kind == .all) &&
+            AppDataSafety.containsExportedWorks(in:session.stemAddon.folderURL)
+        if stemProtected {
+            return "2ステム補正フォルダに書き出した作品が含まれるため、削除しません。作品を別の場所へ移してください。"
         }
         return nil
     }

@@ -2,12 +2,148 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct RestoreRangeEvent: Decodable, Sendable, Equatable {
+    var startSeconds: Double?
+    var endSeconds: Double?
+    var influenceStartSeconds: Double?
+    var influenceEndSeconds: Double?
+    var targetBands: [String]?
+    var fadeSeconds: Double?
+}
+
+struct RestoreCandidateEvent: Decodable, Sendable, Equatable {
+    var startSeconds: Double?
+    var endSeconds: Double?
+    var influenceStartSeconds: Double?
+    var influenceEndSeconds: Double?
+    var targetBands: [String]?
+    var accepted: Bool?
+    var reason: String?
+    var reasonText: String?
+    var weight: Double?
+    var peakAtFullDb: Double?
+    var peakAtHalfDb: Double?
+    var improvementAtFullDb: Double?
+    var improvementAtHalfDb: Double?
+    var boundaryContrastDb: Double?
+}
+
+struct RestoreCombinedEvent: Decodable, Sendable, Equatable {
+    var applied: Bool?
+    var changedSeconds: Double?
+    var changedStartSeconds: Double?
+    var changedEndSeconds: Double?
+    var influenceSeconds: Double?
+    var maxMidDelta: Double?
+}
+
+struct RestoreSubEvent: Decodable, Sendable, Equatable {
+    var applied: Bool?
+    var status: String?
+    var reason: String?
+    var reasonText: String?
+    var scope: String?
+    var metricScope: String?
+    var appliedSeconds: Double?
+    var changedSeconds: Double?
+    var changedStartSeconds: Double?
+    var changedEndSeconds: Double?
+    var maxReductionDb: Double?
+    var maxMidDelta: Double?
+    var ranges: [RestoreRangeEvent]?
+}
+
+struct RestoreOptionEvent: Decodable, Sendable, Equatable {
+    var requested: Bool?
+    var applied: Bool?
+    var status: String?
+    var reason: String?
+    var reasonText: String?
+    var eligibleBlockCount: Int?
+    var appliedBlockCount: Int?
+    var appliedSeconds: Double?
+    var influenceSeconds: Double?
+    var maxReductionDb: Double?
+    var maxGainDb: Double?
+    var gainDb: Double?
+    var changedSeconds: Double?
+    var changedStartSeconds: Double?
+    var changedEndSeconds: Double?
+    var cutoffBeforeHz: Double?
+    var cutoffAfterHz: Double?
+    var cutoffCandidateHz: Double?
+    var cutoffChangeHz: Double?
+    var inferenceExecuted: Bool?
+    var maxSampleDelta: Double?
+    var candidateRangeCount: Int?
+    var selectedRangeCount: Int?
+    var rejectedRangeCount: Int?
+    var acceptedReducedRangeCount: Int?
+    var candidateWindowCount: Int?
+    var selectedWindowCount: Int?
+    var candidateSeconds: Double?
+    var mixedSeconds: Double?
+    var maximumMixWeight: Double?
+    var maxDropDb: Double?
+    var narrowPeakIncreaseDb: Double?
+    var remainingPeakIncreaseDb: Double?
+    var peakControl: Bool?
+    var adoptionRangeCount: Int?
+    var adoptionSeconds: Double?
+    var adoptionInfluenceSeconds: Double?
+    var stemDeltaSeconds: Double?
+    var changedFromInputSeconds: Double?
+    var changedFromBaseSeconds: Double?
+    var instrumentalToneApplied: Bool?
+    var instrumentalToneSeconds: Double?
+    var delayMeasured: Bool?
+    var bestLagSamples: Int?
+    var basePathApplied: Bool?
+    var stemPathApplied: Bool?
+    var scope: String?
+    var metricScope: String?
+    var basePath: RestoreSubEvent?
+    var stemPath: RestoreSubEvent?
+    var instrumentalTone: RestoreSubEvent?
+    var basePresence: RestoreSubEvent?
+    var ranges: [RestoreRangeEvent]?
+    var candidates: [RestoreCandidateEvent]?
+    var adoptionRanges: [RestoreRangeEvent]?
+    var combined: RestoreCombinedEvent?
+}
+
+struct RestoreOptionsEvent: Decodable, Sendable, Equatable {
+    var sideClarity: RestoreOptionEvent? = nil
+    var upperSide: RestoreOptionEvent? = nil
+    var preserveAir: RestoreOptionEvent? = nil
+    var presence: RestoreOptionEvent? = nil
+    var body: RestoreOptionEvent? = nil
+    var localizedApollo: RestoreOptionEvent? = nil
+    var stemRepair: RestoreOptionEvent? = nil
+
+    var requestedOptions: [(key: String, event: RestoreOptionEvent)] {
+        [
+            ("sideClarity", sideClarity),
+            ("upperSide", upperSide),
+            ("preserveAir", preserveAir),
+            ("presence", presence),
+            ("body", body),
+            ("localizedApollo", localizedApollo),
+            ("stemRepair", stemRepair),
+        ].compactMap { key, event in
+            guard let event, event.requested == true else { return nil }
+            return (key, event)
+        }
+    }
+}
+
 struct JobEvent: Decodable, Sendable {
     let kind: String
     var key, name, message: String?
     var masteringMode, restoreStatus, fallbackReason, apolloInput: String?
-    var apolloRequested, apolloApplied: Bool?
+    var apolloRequested, apolloApplied, apolloInferenceExecuted: Bool?
     var restoreWindows, restoreReducedWindows, restoreForcedOffWindows, restoreSwitches: Int?
+    var restoreOptions: RestoreOptionsEvent?
     var total, index: Int?
     var progress, lufs, peak, reduction: Double?
 }
@@ -21,7 +157,7 @@ struct ImportJob: Sendable {
              reprocess: Bool = false, target: Double = -17.5, highpass: Bool = false, format: String = "alac",
              measureOnly: Bool = false, referenceLUFS: Double? = nil, apollo: Bool = false,
              libraryRoot: URL? = nil, matchSelection: Bool = false, masteringMode: String? = nil,
-             intraTrackLevel: Bool = false,
+             intraTrackLevel: Bool = false, restoreOptions: [String: Bool] = [:],
              publish: @escaping @MainActor @Sendable (JobEvent) -> Void) async throws {
         let manager = FileManager.default
         let files: [String]
@@ -42,6 +178,10 @@ struct ImportJob: Sendable {
         if let masteringMode { payload["masteringMode"]=masteringMode }
         if intraTrackLevel, destination != nil, !measureOnly, !reprocess {
             payload["intraTrackLevel"]=true
+        }
+        let activeRestoreOptions=restoreOptions.filter { $0.value }
+        if masteringMode == "restore", destination != nil, !measureOnly, !reprocess, !activeRestoreOptions.isEmpty {
+            payload["restoreOptions"]=activeRestoreOptions
         }
         try JSONSerialization.data(withJSONObject:payload).write(to:request,options:.atomic)
         defer {

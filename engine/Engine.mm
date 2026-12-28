@@ -1,9 +1,17 @@
 #include "Analysis.hpp"
 #include "Apollo.hpp"
+#include "Body.hpp"
 #include "DeHarsh.hpp"
 #include "IntraTrack.hpp"
+#include "LocalizedApollo.hpp"
 #include "NoisePreview.hpp"
+#include "PreserveAir.hpp"
 #include "Restore.hpp"
+#include "RestoreSpectral.hpp"
+#include "SidePresence.hpp"
+#include "SideClarity.hpp"
+#include "StemBlend.hpp"
+#include "StemRepair.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -35,8 +43,22 @@ struct Staging {
     }
     ~Staging(){[fm() removeItemAtPath:path error:nil];}
 };
+struct RestoreOptionFlags {
+    bool sideClarity=false;
+    bool upperSide=false;
+    bool preserveAir=false;
+    bool presence=false;
+    bool body=false;
+    bool localizedApollo=false;
+    bool stemRepair=false;
+    bool any() const {
+        return sideClarity||upperSide||preserveAir||presence
+            ||body||localizedApollo||stemRepair;
+    }
+};
 inline Text allocate(Text parent,int preset,int deHarsh,double target,Text format,bool apollo,bool matchSelection,
-                     bool restoreMode=false,bool intraTrackLevel=false){
+                     bool restoreMode=false,bool intraTrackLevel=false,
+                     const RestoreOptionFlags& restoreOptions={}){
     NSDateFormatter *f=[NSDateFormatter new];
     f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat=@"yyyy-MM-dd HHmmss";
@@ -45,7 +67,32 @@ inline Text allocate(Text parent,int preset,int deHarsh,double target,Text forma
     if(matchSelection) suffix=[suffix stringByAppendingString:@"・音量統一"];
     if(restoreMode) suffix=[suffix stringByAppendingString:@"・リストア β"];
     if(intraTrackLevel) suffix=[suffix stringByAppendingString:@"・曲内音量補正"];
-    Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@%@",[f stringFromDate:NSDate.date],label(preset),target,format.uppercaseString,suffix];
+    int optionCount=0;
+    for(bool enabled:{restoreOptions.sideClarity,restoreOptions.upperSide,
+                       restoreOptions.preserveAir,restoreOptions.presence,
+                       restoreOptions.body,restoreOptions.localizedApollo,
+                       restoreOptions.stemRepair})
+        if(enabled) ++optionCount;
+    if(optionCount>=4){
+        // The seven long Japanese labels can exceed the filesystem's byte
+        // limit.  Keep the short legacy naming for zero to three options and
+        // retain every detailed option in export.json.
+        suffix=[suffix stringByAppendingFormat:@"・追加%d項目",optionCount];
+    }else{
+        if(restoreOptions.sideClarity) suffix=[suffix stringByAppendingString:@"・左右の滲み抑制"];
+        if(restoreOptions.upperSide) suffix=[suffix stringByAppendingString:@"・超高域の広がり"];
+        if(restoreOptions.preserveAir) suffix=[suffix stringByAppendingString:@"・高域の抜け"];
+        if(restoreOptions.presence) suffix=[suffix stringByAppendingString:@"・中高域の濁り"];
+        if(restoreOptions.body) suffix=[suffix stringByAppendingString:@"・中低域の厚み"];
+        if(restoreOptions.localizedApollo) suffix=[suffix stringByAppendingString:@"・Apollo限定"];
+        if(restoreOptions.stemRepair) suffix=[suffix stringByAppendingString:@"・2ステム補正"];
+    }
+    Text timestamp=[f stringFromDate:NSDate.date];
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+    const char *fixedStamp=getenv("CHIKA_TEST_FOLDER_STAMP");
+    if(fixedStamp&&*fixedStamp) timestamp=@(fixedStamp);
+#endif
+    Text base=[NSString stringWithFormat:@"%@ %@ %g LUFS %@%@",timestamp,label(preset),target,format.uppercaseString,suffix];
     for(int i=1;i<=10000;i++){
         Text path=join(parent,i==1?base:[NSString stringWithFormat:@"%@ (%d)",base,i]);
         NSError *err=nil;
@@ -55,6 +102,56 @@ inline Text allocate(Text parent,int preset,int deHarsh,double target,Text forma
     throw runtime_error("書き出し先のフォルダを確認してください");
 }
 struct Stopped {};
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+std::atomic<int> testInferenceActive{0};
+std::atomic<int> testInferencePeak{0};
+std::atomic<int> testInferenceCalls{0};
+std::atomic<long long> testInferenceWaitMicros{0};
+std::atomic<long long> testInferenceHoldMicros{0};
+#endif
+struct InferenceLease {
+    std::unique_lock<std::mutex> lock;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+    std::chrono::steady_clock::time_point acquired;
+#endif
+    explicit InferenceLease(std::unique_lock<std::mutex>&& value):lock(std::move(value)){
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        acquired=std::chrono::steady_clock::now();
+        ++testInferenceCalls;
+        const int now=++testInferenceActive;
+        int peak=testInferencePeak.load();
+        while(now>peak&&!testInferencePeak.compare_exchange_weak(peak,now)){}
+#endif
+    }
+    ~InferenceLease(){
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        const auto used=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()-acquired).count();
+        testInferenceHoldMicros+=used;
+        --testInferenceActive;
+#endif
+    }
+    InferenceLease(const InferenceLease&)=delete;
+    InferenceLease& operator=(const InferenceLease&)=delete;
+};
+// The single Metal inference gate is shared by Apollo and BS-RoFormer.  CPU
+// work (decoding, FFmpeg conversion, analysis) stays outside the lock.
+inline InferenceLease acquireInference(const std::function<bool()>& stopped){
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+    const auto begin=std::chrono::steady_clock::now();
+#endif
+    std::unique_lock<std::mutex> lock(apolloInferenceMutex,std::defer_lock);
+    while(!lock.try_lock()){
+        if(stopped()) throw Stopped{};
+        usleep(50000);
+    }
+    if(stopped()) throw Stopped{};
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+    testInferenceWaitMicros+=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-begin).count();
+#endif
+    return InferenceLease(std::move(lock));
+}
 inline void previewKeyCheck(Dict req,NSArray *allowed){
     NSSet *keys=[NSSet setWithArray:allowed];
     for(id key in req)
@@ -99,6 +196,581 @@ inline double previewDuration(Text path,Dict info){
     double duration=double(decodedFrameCount(path))/rate;
     require(duration>=0.999&&duration<=1800.1,@"1秒〜30分の音源を選んでください");
     return duration;
+}
+inline RestoreOptionFlags parseRestoreOptions(Dict req){
+    RestoreOptionFlags options;
+    id value=req[@"restoreOptions"];
+    if(!value) return options;
+    require([value isKindOfClass:NSDictionary.class],@"追加オプションの設定が不正です");
+    Dict dictionary=(Dict)value;
+    for(id key in dictionary){
+        require([key isKindOfClass:NSString.class],@"追加オプションの設定が不正です");
+        id entry=dictionary[key];
+        require([entry isKindOfClass:NSNumber.class]&&
+                (strcmp([entry objCType],"c")==0||strcmp([entry objCType],"B")==0),
+                @"追加オプションの設定が不正です");
+        BOOL enabled=[entry boolValue];
+        if([key isEqual:@"sideClarity"]){
+            options.sideClarity=enabled;
+        }else if([key isEqual:@"upperSide"]){
+            options.upperSide=enabled;
+        }else if([key isEqual:@"preserveAir"]){
+            options.preserveAir=enabled;
+        }else if([key isEqual:@"presence"]){
+            options.presence=enabled;
+        }else if([key isEqual:@"body"]){
+            options.body=enabled;
+        }else if([key isEqual:@"localizedApollo"]){
+            options.localizedApollo=enabled;
+        }else if([key isEqual:@"stemRepair"]){
+            options.stemRepair=enabled;
+        }else{
+            require(NO,@"追加オプションの設定が不正です");
+        }
+    }
+    return options;
+}
+inline Text sideClarityReasonText(const std::string& reason){
+    if(reason=="applied") return @"適用";
+    if(reason=="no-full-block") return @"4秒ブロックが不足";
+    if(reason=="no-multiband-block") return @"複数帯域条件に該当する4秒区間なし";
+    if(reason=="protected") return @"片側無音・強い左右振りの保護で見送り";
+    if(reason=="restore-fallback") return @"標準処理へ復帰したため休止";
+    if(reason=="not-processed") return @"未処理";
+    if(reason=="failed") return @"左右の滲み抑制の処理に失敗";
+    if(reason=="off") return @"OFF";
+    return @(reason.c_str());
+}
+inline void appendCombinedInfo(
+    NSMutableDictionary *info,
+    const sideClarity::Report::CombinedReport& combined
+){
+    if(!combined.valid) return;
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    info[@"combined"]=@{
+        @"valid":@YES,
+        @"applied":@(combined.applied),
+        @"changedSeconds":@(rounded(combined.changedSeconds,3)),
+        @"changedStartSeconds":@(rounded(combined.changedStartSeconds,3)),
+        @"changedEndSeconds":@(rounded(combined.changedEndSeconds,3)),
+        @"influenceSeconds":@(rounded(combined.influenceSeconds,3)),
+        @"maxMidDelta":@(combined.maxMidDelta),
+        @"changedFrames":@(combined.changedFrames)};
+}
+inline NSMutableDictionary *sideClarityInfo(const sideClarity::Report& report,bool detailed=false){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    NSMutableDictionary *info=[@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":sideClarityReasonText(report.reason),
+        @"eligibleBlockCount":@(report.eligibleBlocks),
+        @"appliedBlockCount":@(report.appliedBlocks),
+        @"appliedSeconds":@(rounded(report.appliedSeconds,3)),
+        @"influenceSeconds":@(rounded(report.influenceSeconds,3)),
+        @"changedSeconds":@(rounded(report.changedSeconds,3)),
+        @"maxReductionDb":@(rounded(report.observedMaxReductionDb,2)),
+        @"maxMidDelta":@(report.maxMidDelta)} mutableCopy];
+    if(detailed){
+        info[@"changedStartSeconds"]=@(rounded(report.changedStartSeconds,3));
+        info[@"changedEndSeconds"]=@(rounded(report.changedEndSeconds,3));
+        info[@"protection"]=@{
+            @"windowMs":@20,
+            @"floorDb":@-65,
+            @"imbalanceDb":@-12,
+            @"fadeInMs":@10,
+            @"fadeOutMs":@100,
+            @"intervals":@(report.protectionIntervals),
+            @"protectedSeconds":@(rounded(report.protectedSeconds,3))};
+        int count48=0,count812=0;
+        for(const auto& block:report.blocks){
+            if(!block.eligible||!block.applied) continue;
+            if(block.targetMask&1) count48++;
+            if(block.targetMask&2) count812++;
+        }
+        const double maxReduction=rounded(report.observedMaxReductionDb,2);
+        info[@"bands"]=@{
+            @"4-8":@{@"blockCount":@(count48),@"seconds":@(rounded(count48*4.0,1)),
+                       @"maxReductionDb":@(count48>0?maxReduction:0.0)},
+            @"8-12":@{@"blockCount":@(count812),@"seconds":@(rounded(count812*4.0,1)),
+                        @"maxReductionDb":@(count812>0?maxReduction:0.0)}};
+        NSMutableArray *ranges=[NSMutableArray array];
+        for(const auto& range:report.ranges){
+            NSMutableArray *bands=[NSMutableArray array];
+            if(range.target48) [bands addObject:@"4-8"];
+            if(range.target812) [bands addObject:@"8-12"];
+            [ranges addObject:@{
+                @"firstBlock":@(range.firstBlock),
+                @"lastBlock":@(range.lastBlock),
+                @"startSeconds":@(rounded(range.coreStartSeconds,3)),
+                @"endSeconds":@(rounded(range.coreEndSeconds,3)),
+                @"influenceStartSeconds":@(rounded(range.influenceStartSeconds,3)),
+                @"influenceEndSeconds":@(rounded(range.influenceEndSeconds,3)),
+                @"targetBands":bands}];
+        }
+        info[@"ranges"]=ranges;
+    }
+    appendCombinedInfo(info,report.combined);
+    return info;
+}
+
+inline Text restoreCommonReason(const std::string& reason){
+    if(reason=="applied") return @"適用";
+    if(reason=="off") return @"OFF";
+    if(reason=="not-processed") return @"未処理";
+    if(reason=="not-run") return @"未処理";
+    if(reason=="restore-fallback") return @"標準処理へ復帰したため休止";
+    if(reason=="failed") return @"処理に失敗";
+    if(reason=="no-full-block") return @"4秒ブロックが不足";
+    if(reason=="protected") return @"片側無音・強い左右振りの保護で見送り";
+    if(reason=="empty") return @"音声が空";
+    if(reason=="short") return @"解析区間が不足";
+    return @(reason.c_str());
+}
+inline Text upperSideReason(const std::string& reason){
+    if(reason=="no-eligible-block")
+        return @"12〜20 kHzの低相関・平坦度・帯域エネルギーが持続する4秒区間なし";
+    return restoreCommonReason(reason);
+}
+inline Text presenceReason(const std::string& reason){
+    if(reason=="no-eligible-block")
+        return @"2〜4.5 kHzの突出と平坦度上昇が持続する4秒区間なし";
+    return restoreCommonReason(reason);
+}
+inline Text bodyReason(const std::string& reason){
+    if(reason=="not-thin") return @"150〜350 Hzの不足が曲全体で継続していない";
+    return restoreCommonReason(reason);
+}
+inline Text preserveAirReason(const std::string& reason){
+    if(reason=="deharsh-off") return @"トゲ抜きOFFのため無処理";
+    if(reason=="high-band-not-deficient") return @"高域は不足しておらず、固定ローパスの緩和は不要";
+    if(reason=="applied-dark-high-band") return @"高域が暗いため固定ローパスを緩和";
+    if(reason=="applied-apollo-restored-high-band")
+        return @"Apolloで復元した高域を保つため固定ローパスを緩和";
+    if(reason=="applied-dark-and-apollo-restored")
+        return @"高域が暗くApollo復元があるため固定ローパスを緩和";
+    if(reason=="not-measurable")
+        return @"有音区間の基準帯域が不足し高域を測定できない";
+    return restoreCommonReason(reason);
+}
+inline Text localizedApolloReason(const std::string& reason,bool inferenceExecuted=false){
+    if(reason=="off") return @"OFF";
+    if(reason=="inference-not-run") return @"Apollo推論を実行していない";
+    if(reason=="no-baseline-high-band")
+        return inferenceExecuted ? @"Apolloで解析しましたが、比較できる高域の基準がないため補完していません"
+                                 : @"比較できる高域の基準区間がない";
+    if(reason=="no-sustained-high-band-drop")
+        return inferenceExecuted ? @"Apolloで解析しましたが、補完が必要な高域の落ち込みは見つかりませんでした"
+                                 : @"持続する高域帯域の急落なし";
+    if(reason=="narrowband-peak")
+        return inferenceExecuted ? @"Apolloで解析しましたが、細い音が強くなりすぎるため、補完は使いませんでした"
+                                 : @"新しい狭帯域ピークが続くため見送り";
+    if(reason=="applied-reduced-mix") return @"Apolloの補完を弱めて適用";
+    if(reason=="applied") return @"Apolloの補完を欠けた帯域に適用";
+    if(reason=="no-change") return @"補完しても音が変わらないため見送り";
+    if(reason=="no-deficit-improvement")
+        return inferenceExecuted ? @"Apolloで解析しましたが、欠損が十分に改善しないため、補完は使いませんでした"
+                                 : @"混合しても欠損が改善しないため見送り";
+    if(reason=="no-active-context")
+        return inferenceExecuted ? @"Apolloで解析しましたが、周囲との差が緩やかなため、補完は使いませんでした"
+                                 : @"周辺の有音区間との差が緩やかで、急落として扱わない";
+    if(reason=="restore-fallback") return @"標準処理へ復帰したため休止";
+    if(reason=="failed") return @"Apolloの補完処理に失敗";
+    if(reason=="not-processed") return @"未処理";
+    if(reason=="short") return @"解析区間が不足";
+    return restoreCommonReason(reason);
+}
+inline Text stemRepairReason(const std::string& reason){
+    if(reason=="no-overlap-suspected") return @"歌と伴奏の重なりが疑われる区間なし";
+    if(reason=="model-unavailable") return @"BS-RoFormerアドオンが見つからない";
+    if(reason=="model-checksum") return @"BS-RoFormerアドオンのサイズまたはSHA-256が一致しない";
+    if(reason=="runtime-failed") return @"分離ランタイムが失敗したため2mixへ復帰";
+    if(reason=="runtime-launch-failed") return @"分離ランタイムを起動できないため2mixへ復帰";
+    if(reason=="output-missing") return @"分離後のステムを取得できないため2mixへ復帰";
+    if(reason=="decode-failed") return @"分離後のステムを読み取れないため2mixへ復帰";
+    if(reason=="length-mismatch") return @"ステムの長さが一致しないため2mixへ復帰";
+    if(reason=="invalid-audio") return @"ステムに無効な音声サンプルがあるため2mixへ復帰";
+    if(reason=="abnormal-peak") return @"ステムに異常なピークがあるため2mixへ復帰";
+    if(reason=="resynthesis-residual") return @"再合成残差が大きいため2mixへ復帰";
+    if(reason=="remix-correlation") return @"再合成の相関が低いため2mixへ復帰";
+    if(reason=="polarity") return @"ステムの極性不一致を検出したため2mixへ復帰";
+    if(reason=="channel-swap") return @"ステムの左右不一致を検出したため2mixへ復帰";
+    if(reason=="delay") return @"ステムの時間ずれを検出したため2mixへ復帰";
+    if(reason=="delay-unmeasurable") return @"有音区間が不足し時間ずれを測定できないため2mixへ復帰";
+    if(reason=="separation-leak") return @"分離漏れの疑いがあるため2mixへ復帰";
+    if(reason=="level-balance") return @"ステムの音量バランスが異常なため2mixへ復帰";
+    if(reason=="no-change") return @"伴奏への補正で差分なし";
+    if(reason=="restore-fallback") return @"標準処理へ復帰したため休止";
+    return restoreCommonReason(reason);
+}
+inline NSMutableDictionary *spectralInfo(
+    const SpectralReport& report,
+    Text optionName,
+    bool detailed=false
+){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    const Text reasonText=[optionName isEqual:@"upperSide"]
+        ?upperSideReason(report.reason):presenceReason(report.reason);
+    NSMutableDictionary *info=[@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":reasonText,
+        @"eligibleBlockCount":@(report.eligibleBlocks),
+        @"appliedBlockCount":@(report.appliedBlocks),
+        @"appliedSeconds":@(rounded(report.appliedSeconds,3)),
+        @"influenceSeconds":@(rounded(report.influenceSeconds,3)),
+        @"changedSeconds":@(rounded(report.changedSeconds,3)),
+        @"maxReductionDb":@(rounded(report.observedMaxReductionDb,2)),
+        @"maxMidDelta":@(report.maxMidDelta)} mutableCopy];
+    if(detailed){
+        info[@"changedStartSeconds"]=@(rounded(report.changedStartSeconds,3));
+        info[@"changedEndSeconds"]=@(rounded(report.changedEndSeconds,3));
+        info[@"protection"]=@{
+            @"windowMs":@20,
+            @"floorDb":@-65,
+            @"imbalanceDb":@-12,
+            @"fadeInMs":@10,
+            @"fadeOutMs":@100,
+            @"intervals":@(report.protectionIntervals),
+            @"protectedSeconds":@(rounded(report.protectedSeconds,3))};
+        const double maxReduction=rounded(report.observedMaxReductionDb,2);
+        NSMutableDictionary *bands=[NSMutableDictionary dictionary];
+        for(const auto& label:report.bands){
+            bands[@(label.c_str())]=@{
+                @"blockCount":@(report.appliedBlocks),
+                @"seconds":@(rounded(report.appliedSeconds,3)),
+                @"maxReductionDb":@(maxReduction)};
+        }
+        info[@"bands"]=bands;
+        NSMutableArray *ranges=[NSMutableArray array];
+        for(const auto& range:report.ranges){
+            NSMutableArray *rangeBands=[NSMutableArray array];
+            for(const auto& band:range.bands) [rangeBands addObject:@(band.c_str())];
+            [ranges addObject:@{
+                @"firstBlock":@(range.firstBlock),
+                @"lastBlock":@(range.lastBlock),
+                @"startSeconds":@(rounded(range.coreStartSeconds,3)),
+                @"endSeconds":@(rounded(range.coreEndSeconds,3)),
+                @"influenceStartSeconds":@(rounded(range.influenceStartSeconds,3)),
+                @"influenceEndSeconds":@(rounded(range.influenceEndSeconds,3)),
+                @"targetBands":rangeBands}];
+        }
+        info[@"ranges"]=ranges;
+    }
+    appendCombinedInfo(info,report.combined);
+    return info;
+}
+inline NSMutableDictionary *bodyInfo(const body::Report& report,bool detailed=false){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    NSMutableDictionary *info=[@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":bodyReason(report.reason),
+        @"fullBlockCount":@(report.fullBlocks),
+        @"activeBlockCount":@(report.activeBlocks),
+        @"overallLowRatioDb":@(rounded(report.overallLowRatioDb,2)),
+        @"sustainedThinFraction":@(rounded(report.sustainedThinFraction,3)),
+        @"maxGainDb":@(rounded(report.gainDb,2)),
+        @"gainDb":@(rounded(report.gainDb,2)),
+        @"changedSeconds":@(rounded(report.applied?report.durationSeconds:0.0,3)),
+        @"peakBefore":@(report.peakBefore),
+        @"peakAfter":@(report.peakAfter)} mutableCopy];
+    if(detailed){
+        info[@"bands"]=@{@"150-350":@{
+            @"seconds":@(rounded(report.applied?report.durationSeconds:0.0,3)),
+            @"maxGainDb":@(rounded(report.gainDb,2))}};
+        info[@"ranges"]=report.applied?@[@{
+            @"startSeconds":@0,
+            @"endSeconds":@(rounded(report.durationSeconds,3)),
+            @"influenceStartSeconds":@0,
+            @"influenceEndSeconds":@(rounded(report.durationSeconds,3)),
+            @"targetBands":@[@"150-350"]}]:@[];
+    }
+    return info;
+}
+inline NSMutableDictionary *preserveAirInfo(const preserveAir::Report& report){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    return [@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":preserveAirReason(report.reason),
+        @"cutoffBeforeHz":@(rounded(report.cutoffBeforeHz,1)),
+        @"cutoffAfterHz":@(rounded(report.cutoffAfterHz,1)),
+        @"cutoffCandidateHz":@(rounded(report.cutoffCandidateHz,1)),
+        @"cutoffChangeHz":@(rounded(report.cutoffAfterHz-report.cutoffBeforeHz,1)),
+        @"highShareDb":@(rounded(report.highShareDb,2)),
+        @"highBandMeasured":@(report.highBandMeasured),
+        @"activeFrames":@(report.activeFrames),
+        @"preApolloHighShareDb":@(rounded(report.preApolloHighShareDb,2)),
+        @"postApolloHighShareDb":@(rounded(report.postApolloHighShareDb,2)),
+        @"apolloHighGainDb":@(rounded(report.apolloHighGainDb,2)),
+        @"dark":@(report.dark),
+        @"apolloRestored":@(report.apolloRestored),
+        @"darkThresholdDb":@(report.darkThresholdDb),
+        @"referenceBand":@"1-4 kHz (L/R power)",
+        @"dynamicSuppressionUnchanged":@YES,
+        @"cutoffIncreaseHz":@(report.applied
+            ?rounded(report.cutoffAfterHz-report.cutoffBeforeHz,1):0.0),
+        @"bands":@{@"8-20":@{
+            @"highShareDb":@(rounded(report.highShareDb,2)),
+            @"preApolloHighShareDb":@(rounded(report.preApolloHighShareDb,2)),
+            @"postApolloHighShareDb":@(rounded(report.postApolloHighShareDb,2))}}} mutableCopy];
+}
+inline NSMutableDictionary *localizedApolloInfo(
+    const localizedApollo::Report& report,
+    bool detailed=false
+){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    NSMutableDictionary *info=[@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":localizedApolloReason(report.reason,report.inferenceExecuted),
+        @"inferenceExecuted":@(report.inferenceExecuted),
+        @"windowCount":@(report.windowCount),
+        @"candidateWindowCount":@(report.candidateWindowCount),
+        @"selectedWindowCount":@(report.selectedWindowCount),
+        @"candidateRangeCount":@(report.candidateRangeCount),
+        @"selectedRangeCount":@(report.selectedRangeCount),
+        @"rejectedRangeCount":@(report.rejectedRangeCount),
+        @"acceptedReducedRangeCount":@(report.acceptedReducedRangeCount),
+        @"baselineDb":@(rounded(report.baselineDb,2)),
+        @"maxDropDb":@(rounded(report.maxDropDb,2)),
+        @"activityFloorDb":@(report.activityFloorDb),
+        @"transitionHz":@(report.transitionHz),
+        @"outerTransitionHz":@(report.outerTransitionHz),
+        @"protectionIntervals":@(report.protectionIntervals),
+        @"protectedSeconds":@(rounded(report.protectedSeconds,3)),
+        @"maximumMixWeight":@(rounded(report.mixWeight,2)),
+        @"candidateSeconds":@(rounded(report.candidateSeconds,3)),
+        @"mixedSeconds":@(rounded(report.mixedSeconds,3)),
+        @"influenceSeconds":@(rounded(report.influenceSeconds,3)),
+        @"changedSeconds":@(rounded(report.changedSeconds,3)),
+        @"maxSampleDelta":@(report.maxSampleDelta),
+        @"maxDeltaRmsDb":@(rounded(report.maxDeltaRmsDb,2)),
+        @"narrowPeakIncreaseDb":@(rounded(report.narrowPeakIncreaseDb,2)),
+        @"remainingPeakIncreaseDb":@(rounded(report.remainingPeakIncreaseDb,2)),
+        @"peakControl":@(report.peakControl),
+        @"fadeSeconds":@(report.fadeSeconds),
+        @"modelId":@(report.modelId.c_str()),
+        @"modelVersion":@(report.modelVersion.c_str()),
+        @"modelSha256":@(report.modelSha256.c_str()),
+        @"input":@"48k-stereo",
+        @"inference":@"Apollo full-track; band-limited high-band difference mixed only in inspected ranges"} mutableCopy];
+    NSMutableSet *bandNames=[NSMutableSet set];
+    for(const auto& candidate:report.candidates){
+        if(!candidate.accepted) continue;
+        for(const auto& band:candidate.range.bands)
+            [bandNames addObject:@(band.c_str())];
+    }
+    NSMutableDictionary *bandInfo=[NSMutableDictionary dictionary];
+    for(NSString *name in bandNames){
+        bandInfo[name]=@{
+            @"selectedSeconds":@(rounded(report.mixedSeconds,3)),
+            @"maxDropDb":@(rounded(report.maxDropDb,2))};
+    }
+    info[@"bands"]=bandInfo;
+    NSMutableArray *candidates=[NSMutableArray array];
+    for(const auto& candidate:report.candidates){
+        NSMutableArray *bands=[NSMutableArray array];
+        for(const auto& band:candidate.range.bands)
+            [bands addObject:@(band.c_str())];
+        [candidates addObject:@{
+            @"startSeconds":@(rounded(candidate.range.coreStartSeconds,3)),
+            @"endSeconds":@(rounded(candidate.range.coreEndSeconds,3)),
+            @"influenceStartSeconds":@(rounded(candidate.range.influenceStartSeconds,3)),
+            @"influenceEndSeconds":@(rounded(candidate.range.influenceEndSeconds,3)),
+            @"targetBands":bands,
+            @"accepted":@(candidate.accepted),
+            @"reason":@(candidate.reason.c_str()),
+            @"reasonText":localizedApolloReason(candidate.reason),
+            @"weight":@(candidate.weight),
+            @"peakAtFullDb":@(rounded(candidate.peakAtFullDb,2)),
+            @"peakAtHalfDb":@(rounded(candidate.peakAtHalfDb,2)),
+            @"improvementAtFullDb":@(rounded(candidate.improvementAtFullDb,2)),
+            @"improvementAtHalfDb":@(rounded(candidate.improvementAtHalfDb,2)),
+            @"boundaryContrastDb":@(rounded(candidate.boundaryContrastDb,2))}];
+    }
+    info[@"candidates"]=candidates;
+    if(detailed){
+        NSMutableArray *ranges=[NSMutableArray array];
+        for(const auto& range:report.ranges){
+            NSMutableArray *bands=[NSMutableArray array];
+            for(const auto& band:range.bands)
+                [bands addObject:@(band.c_str())];
+            [ranges addObject:@{
+                @"startSeconds":@(rounded(range.coreStartSeconds,3)),
+                @"endSeconds":@(rounded(range.coreEndSeconds,3)),
+                @"influenceStartSeconds":@(rounded(range.influenceStartSeconds,3)),
+                @"influenceEndSeconds":@(rounded(range.influenceEndSeconds,3)),
+                @"targetBands":bands}];
+        }
+        info[@"ranges"]=ranges;
+    }
+    return info;
+}
+inline NSMutableDictionary *stemRepairInfo(
+    const stemRepair::Report& report,
+    const SpectralReport& tone,
+    bool presenceWasRequested,
+    bool sideRequested,
+    const sideClarity::Report& stemSide,
+    bool upperRequested,
+    const SpectralReport& stemUpper,
+    const sideClarity::Report& baseSide,
+    const SpectralReport& basePresence,
+    const SpectralReport& baseUpper,
+    bool detailed=false
+){
+    auto rounded=[](double value,int places){
+        const double scale=std::pow(10.0,places);
+        return std::round(value*scale)/scale;
+    };
+    auto measuredFrames=[](int frames,bool measured)->id{
+        return measured?(id)@(frames):(id)NSNull.null;
+    };
+    const Text status=report.applied?@"applied":@(report.reason.c_str());
+    NSMutableDictionary *info=[@{
+        @"requested":@YES,
+        @"applied":@(report.applied),
+        @"status":status,
+        @"reason":status,
+        @"reasonText":stemRepairReason(report.reason),
+        @"inferenceExecuted":@(report.inferenceExecuted),
+        @"mode":@(report.mode.c_str()),
+        @"modelId":@(report.modelId.c_str()),
+        @"modelVersion":@(report.modelVersion.c_str()),
+        @"modelSha256":@(report.modelSha256.c_str()),
+        @"runtimeId":@(report.runtimeId.c_str()),
+        @"runtimeVersion":@(report.runtimeVersion.c_str()),
+        @"backend":@(report.backend.c_str()),
+        @"inputSampleRate":@(report.inputSampleRate),
+        @"stemSampleRate":@(report.stemSampleRate),
+        @"inputFrames":measuredFrames(report.inputFrames,report.inputFramesMeasured),
+        @"vocalFrames":measuredFrames(report.vocalFrames,report.vocalFramesMeasured),
+        @"instrumentalFrames":measuredFrames(report.instrumentalFrames,report.instrumentalFramesMeasured),
+        @"alignedFrames":measuredFrames(report.alignedFrames,report.alignedFramesMeasured),
+        @"inputFramesMeasured":@(report.inputFramesMeasured),
+        @"vocalFramesMeasured":@(report.vocalFramesMeasured),
+        @"instrumentalFramesMeasured":@(report.instrumentalFramesMeasured),
+        @"alignedFramesMeasured":@(report.alignedFramesMeasured),
+        @"lengthAdjusted":@(report.lengthAdjusted),
+        @"durationSeconds":@(rounded(report.durationSeconds,3)),
+        @"residualRmsDb":@(rounded(report.residualRmsDb,2)),
+        @"remixCorrelation":@(rounded(report.remixCorrelation,6)),
+        @"invertedCorrelation":@(rounded(report.invertedCorrelation,6)),
+        @"swappedCorrelation":@(rounded(report.swappedCorrelation,6)),
+        @"bestLagSamples":report.bestLagSamples
+            ? (id)@(*report.bestLagSamples) : (id)NSNull.null,
+        @"delayMeasured":@(report.delayMeasured),
+        @"delaySearchRange":@(report.delaySearchRange),
+        @"delayWindowCount":@(report.delayWindowCount),
+        @"delaySegmentCount":@(report.delaySegmentCount),
+        @"delayLagCorrelation":@(rounded(report.delayLagCorrelation,6)),
+        @"delayZeroCorrelation":@(rounded(report.delayZeroCorrelation,6)),
+        @"delayLagImprovement":@(report.delayLagImprovement),
+        @"vocalInstrumentalCorrelation":@(rounded(report.vocalInstrumentalCorrelation,5)),
+        @"vocalRmsDb":@(rounded(report.vocalRmsDb,2)),
+        @"instrumentalRmsDb":@(rounded(report.instrumentalRmsDb,2)),
+        @"vocalPeak":@(report.vocalPeak),
+        @"instrumentalPeak":@(report.instrumentalPeak),
+        @"changedSeconds":@(rounded(report.changedSeconds,3)),
+        @"changedFromInputSeconds":@(rounded(report.changedFromInputSeconds,3)),
+        @"changedFromBaseSeconds":@(rounded(report.changedFromBaseSeconds,3)),
+        @"changedFrames":@(report.changedFrames),
+        @"maxSampleDelta":@(report.maxSampleDelta),
+        @"maxDeltaRmsDb":@(rounded(report.maxDeltaRmsDb,2)),
+        @"adoptionRangeCount":@(report.adoptionRangeCount),
+        @"adoptionSeconds":@(rounded(report.adoptionSeconds,3)),
+        @"adoptionInfluenceSeconds":@(rounded(report.adoptionInfluenceSeconds,3)),
+        @"stemDeltaSeconds":@(rounded(report.stemDeltaSeconds,3)),
+        @"adoptionFadeSeconds":@(report.adoptionFadeSeconds),
+        @"instrumentalToneApplied":@(tone.applied),
+        @"instrumentalToneSeconds":@(rounded(tone.appliedSeconds,3)),
+        @"instrumentalToneRangeCount":@(tone.ranges.size()),
+        @"vocalPath":@"x + (instrumentalCorrection)",
+        @"reconstruction":@"original + (corrected instrumental - instrumental)",
+        @"bands":@{@"2000-4500":@{
+            @"toneApplied":@(tone.applied),
+            @"toneSeconds":@(rounded(tone.appliedSeconds,3))}}} mutableCopy];
+    NSMutableArray *adoption=[NSMutableArray array];
+    for(const auto& range:report.adoptionRanges){
+        [adoption addObject:@{
+            @"startSeconds":@(rounded(range.startSeconds,3)),
+            @"endSeconds":@(rounded(range.endSeconds,3)),
+            @"influenceStartSeconds":@(rounded(range.influenceStartSeconds,3)),
+            @"influenceEndSeconds":@(rounded(range.influenceEndSeconds,3)),
+            @"fadeSeconds":@(report.adoptionFadeSeconds)}];
+    }
+    info[@"adoptionRanges"]=adoption;
+        if(detailed){
+            info[@"ranges"]=adoption;
+            NSMutableDictionary *toneInfo=spectralInfo(tone,@"presence",detailed);
+            toneInfo[@"requested"]=@(presenceWasRequested);
+        toneInfo[@"scope"]=@"instrumental-only";
+        toneInfo[@"alsoServesRequestedPresence"]=@(presenceWasRequested);
+        info[@"instrumentalTone"]=toneInfo;
+        if(sideRequested){
+            NSMutableDictionary *moved=sideClarityInfo(stemSide,detailed);
+            moved[@"scope"]=@"instrumental-only";
+            info[@"movedSideClarity"]=moved;
+            NSMutableDictionary *base=sideClarityInfo(baseSide,detailed);
+            base[@"scope"]=@"2mix-base";
+            info[@"baseSideClarity"]=base;
+        }
+        if(upperRequested){
+            NSMutableDictionary *moved=spectralInfo(stemUpper,@"upperSide",detailed);
+            moved[@"scope"]=@"instrumental-only";
+            info[@"movedUpperSide"]=moved;
+            NSMutableDictionary *base=spectralInfo(baseUpper,@"upperSide",detailed);
+            base[@"scope"]=@"2mix-base";
+            info[@"baseUpperSide"]=base;
+        }
+        if(presenceWasRequested){
+            NSMutableDictionary *base=spectralInfo(basePresence,@"presence",detailed);
+            base[@"scope"]=@"2mix-base";
+            info[@"basePresence"]=base;
+        }
+        if(sideRequested||upperRequested||presenceWasRequested){
+            NSMutableDictionary *paths=[NSMutableDictionary dictionary];
+            if(sideRequested) paths[@"sideClarity"]=stemSide.applied?@"stem-instrumental":@"none";
+            if(presenceWasRequested) paths[@"presence"]=tone.applied?@"stem-instrumental":@"none";
+            if(upperRequested) paths[@"upperSide"]=stemUpper.applied?@"stem-instrumental":@"none";
+            info[@"instrumentalPathApplied"]=paths;
+        }
+    }
+    return info;
 }
 #ifdef CHIKA_ENABLE_TEST_HOOKS
 inline Text testCaptureDir(){
@@ -311,6 +983,7 @@ struct TrackOutcome {
     Text fallbackReason=@"";
     bool apolloRequested=false;
     bool apolloApplied=false;
+    bool apolloInferenceExecuted=false;
     Text apolloInput=@"";
     int restoreWindows=0;
     int restoreReducedWindows=0;
@@ -323,6 +996,29 @@ struct TrackOutcome {
     Text intraSkipCode=@"";
     Text intraSkipText=@"";
     vector<intra::Segment> intraSegments;
+    bool sideRequested=false;
+    sideClarity::Report sideReport;
+    bool upperRequested=false;
+    SpectralReport upperReport;
+    bool presenceRequested=false;
+    SpectralReport presenceReport;
+    SpectralReport stemToneReport;
+    bool bodyRequested=false;
+    body::Report bodyReport;
+    bool preserveAirRequested=false;
+    preserveAir::Report airReport;
+    bool localizedApolloRequested=false;
+    localizedApollo::Report localizedReport;
+    bool stemRequested=false;
+    stemRepair::Report stemReport;
+    bool havePreApolloHighShare=false;
+    double preApolloHighShareDb=-120;
+    bool havePostApolloHighShare=false;
+    double postApolloHighShareDb=-120;
+    bool stemAdopted=false;
+    bool baseSpectralProcessed=false;
+    sideClarity::Report stemSideReport;
+    SpectralReport stemUpperReport;
     Text error=@"";
     double lufs=0,peak=0,reduction=0;
 };
@@ -341,6 +1037,14 @@ struct Batch {
     bool deHarshComparison;
     bool hpf,compare,reprocess,apollo,restoreMode=false,matchRequested=false;
     bool intraRequested=false;
+    bool sideClarityRequested=false;
+    bool upperSideRequested=false;
+    bool preserveAirRequested=false;
+    bool presenceRequested=false;
+    bool bodyRequested=false;
+    bool localizedApolloRequested=false;
+    bool stemRepairRequested=false;
+    RestoreOptionFlags restoreOptions;
     bool hasReference=false;
     double referenceLevel=0,requestedTarget=0;
     double target;
@@ -351,6 +1055,10 @@ struct Batch {
     bool matchApplied=false;
     NSMutableArray *names;
     mutex output;
+    mutex stemVerifyMutex;
+    bool stemVerifyDone=false;
+    bool stemVerifyOK=false;
+    Text stemVerifyReason=@"";
     Batch(Dict req,Text cancel):marker(cancel),format(req[@"format"]),library(req[@"library"]),paths(req[@"paths"]),
         hpf([req[@"highpass"] boolValue]),compare(![req[@"destination"] length]),
         reprocess([req[@"reprocess"] boolValue]),apollo([req[@"apollo"] boolValue]),
@@ -368,6 +1076,26 @@ struct Batch {
                 [@[@"correction",@"deharsh"] containsObject:comparison],@"比較設定が不正です");
         deHarshComparison=[comparison isEqual:@"deharsh"];
         restoreMode=masteringModeIsRestore(req);
+        restoreOptions=parseRestoreOptions(req);
+        sideClarityRequested=restoreOptions.sideClarity;
+        upperSideRequested=restoreOptions.upperSide;
+        preserveAirRequested=restoreOptions.preserveAir;
+        presenceRequested=restoreOptions.presence;
+        bodyRequested=restoreOptions.body;
+        localizedApolloRequested=restoreOptions.localizedApollo;
+        stemRepairRequested=restoreOptions.stemRepair;
+        if(restoreOptions.any()){
+            require(restoreMode,@"追加オプションはリストア β の書き出しでのみ指定できます");
+            require(!compare,@"比較取り込みでは追加オプションを指定できません");
+            require(!reprocess,@"再作成では追加オプションを指定できません");
+            require(!preserveAirRequested||deHarshPreset>0,
+                    @"「高域の抜けを保つ」は自動トゲ抜きON時のみ指定できます");
+            require(!localizedApolloRequested||apollo,
+                    @"「Apolloを欠けた高域に限定」はAI 帯域復元（Apollo）ON時のみ指定できます");
+            require(!stemRepairRequested||(library.length&&[fm() fileExistsAtPath:
+                    join(library,@"Addons/Stems/bs-roformer-ep368-q8_0.gguf")]),
+                    @"「歌と伴奏を分けて補正」の分離モデルが見つかりません。設定画面からBS-RoFormerアドオンを導入してください");
+        }
         requestedTarget=target;
         matchRequested=[req[@"matchSelection"] boolValue];
         if(compare) require(!restoreMode,@"比較取り込みではマスタリング方式を指定できません");
@@ -388,7 +1116,7 @@ struct Batch {
             }
             if(paths.count>1 && matchRequested) prepared.resize(paths.count);
             folder=allocate(req[@"destination"],preset,deHarshPreset,target,format,apollo,!prepared.empty(),
-                            restoreMode,intraRequested);
+                            restoreMode,intraRequested,restoreOptions);
             NSMutableSet *used=[NSMutableSet set];
             for(Text file in paths){
                 Text stem=file.lastPathComponent.stringByDeletingPathExtension;
@@ -409,6 +1137,20 @@ struct Batch {
             o.restoreStatus=restoreMode?@"pending":@"standard";
             o.apolloRequested=apollo;
             o.intraRequested=intraRequested;
+            o.sideRequested=sideClarityRequested;
+            if(o.sideRequested) o.sideReport.reason="not-processed";
+            o.upperRequested=upperSideRequested;
+            if(o.upperRequested) o.upperReport.reason="not-processed";
+            o.presenceRequested=presenceRequested;
+            if(o.presenceRequested) o.presenceReport.reason="not-processed";
+            o.bodyRequested=bodyRequested;
+            if(o.bodyRequested) o.bodyReport.reason="not-processed";
+            o.preserveAirRequested=preserveAirRequested;
+            if(o.preserveAirRequested) o.airReport.reason="not-processed";
+            o.localizedApolloRequested=localizedApolloRequested;
+            if(o.localizedApolloRequested) o.localizedReport.reason="not-processed";
+            o.stemRequested=stemRepairRequested;
+            if(o.stemRequested) o.stemReport.reason="not-processed";
         }
     }
     bool stopped(){return [fm() fileExistsAtPath:marker];}
@@ -431,6 +1173,7 @@ struct Batch {
             @"fallbackReason":o.fallbackReason,
             @"apolloRequested":@(o.apolloRequested),
             @"apolloApplied":@(o.apolloApplied),
+            @"apolloInferenceExecuted":@(o.apolloInferenceExecuted),
             @"apolloInput":o.apolloInput,
             @"restoreWindows":@(o.restoreWindows),
             @"restoreReducedWindows":@(o.restoreReducedWindows),
@@ -474,6 +1217,70 @@ struct Batch {
             intraInfo[@"skipReasonText"]=text;
         }
         info[@"intraTrackLevel"]=intraInfo;
+        if(o.sideRequested||o.upperRequested||o.presenceRequested||o.bodyRequested
+           ||o.preserveAirRequested||o.localizedApolloRequested||o.stemRequested){
+            NSMutableDictionary *options=[NSMutableDictionary dictionary];
+            const bool stemAdopted=o.stemRequested&&o.stemReport.applied;
+            auto mergeStemPath=[&](NSMutableDictionary *baseInfo,
+                                   NSMutableDictionary *stemInfo,
+                                   bool baseApplied,bool stemApplied)
+                -> NSMutableDictionary *{
+                baseInfo[@"basePathApplied"]=@(baseApplied);
+                baseInfo[@"stemPathApplied"]=@(stemAdopted&&stemApplied);
+                baseInfo[@"scope"]=@"2mix-base";
+                if(stemAdopted&&stemApplied&&!baseApplied){
+                    stemInfo[@"basePathApplied"]=@NO;
+                    stemInfo[@"stemPathApplied"]=@YES;
+                    stemInfo[@"scope"]=@"stem-instrumental";
+                    stemInfo[@"metricScope"]=@"stem-path-only";
+                    stemInfo[@"basePath"]=baseInfo;
+                    stemInfo[@"applied"]=@YES;
+                    stemInfo[@"status"]=@"applied";
+                    stemInfo[@"reason"]=@"applied";
+                    stemInfo[@"reasonText"]=@"適用";
+                    return stemInfo;
+                }
+                if(stemAdopted&&stemApplied){
+                    stemInfo[@"scope"]=@"stem-instrumental";
+                    baseInfo[@"stemPath"]=stemInfo;
+                    baseInfo[@"metricScope"]=@"base-path-only; stem ranges are in stemRepair";
+                    baseInfo[@"applied"]=@YES;
+                    baseInfo[@"status"]=@"applied";
+                    baseInfo[@"reason"]=@"applied";
+                    baseInfo[@"reasonText"]=@"適用";
+                }
+                return baseInfo;
+            };
+            if(o.sideRequested){
+                options[@"sideClarity"]=mergeStemPath(
+                    sideClarityInfo(o.sideReport,detailed),
+                    sideClarityInfo(o.stemSideReport,detailed),
+                    o.sideReport.applied,o.stemSideReport.applied);
+            }
+            if(o.upperRequested){
+                options[@"upperSide"]=mergeStemPath(
+                    spectralInfo(o.upperReport,@"upperSide",detailed),
+                    spectralInfo(o.stemUpperReport,@"upperSide",detailed),
+                    o.upperReport.applied,o.stemUpperReport.applied);
+            }
+            if(o.presenceRequested){
+                options[@"presence"]=mergeStemPath(
+                    spectralInfo(o.presenceReport,@"presence",detailed),
+                    spectralInfo(o.stemToneReport,@"presence",detailed),
+                    o.presenceReport.applied,o.stemToneReport.applied);
+            }
+            if(o.bodyRequested) options[@"body"]=bodyInfo(o.bodyReport,detailed);
+            if(o.preserveAirRequested) options[@"preserveAir"]=preserveAirInfo(o.airReport);
+            if(o.localizedApolloRequested)
+                options[@"localizedApollo"]=localizedApolloInfo(o.localizedReport,detailed);
+            if(o.stemRequested)
+                options[@"stemRepair"]=stemRepairInfo(
+                    o.stemReport,o.stemToneReport,o.presenceRequested,
+                    o.sideRequested,o.stemSideReport,o.upperRequested,
+                    o.stemUpperReport,o.sideReport,o.presenceReport,
+                    o.upperReport,detailed);
+            info[@"restoreOptions"]=options;
+        }
         return info;
     }
     void writeManifest(){
@@ -516,6 +1323,24 @@ struct Batch {
             @"tracks":tracks} mutableCopy];
         if(hasReference) manifest[@"referenceLUFS"]=@(referenceLevel);
         if(matchApplied) manifest[@"commonLUFS"]=@(commonLevel);
+        if(restoreOptions.any()){
+            NSMutableDictionary *options=[NSMutableDictionary dictionary];
+            if(sideClarityRequested) options[@"sideClarity"]=@YES;
+            if(upperSideRequested) options[@"upperSide"]=@YES;
+            if(preserveAirRequested) options[@"preserveAir"]=@YES;
+            if(presenceRequested) options[@"presence"]=@YES;
+            if(bodyRequested) options[@"body"]=@YES;
+            if(localizedApolloRequested) options[@"localizedApollo"]=@YES;
+            if(stemRepairRequested) options[@"stemRepair"]=@YES;
+            manifest[@"restoreOptions"]=options;
+        }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        manifest[@"testDiagnostics"]=@{
+            @"inferenceCalls":@(testInferenceCalls.load()),
+            @"inferencePeakConcurrent":@(testInferencePeak.load()),
+            @"inferenceWaitMs":@(double(testInferenceWaitMicros.load())/1000.0),
+            @"inferenceHoldMs":@(double(testInferenceHoldMicros.load())/1000.0)};
+#endif
         NSData *data=[NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
         require(data&&[data writeToFile:join(folder,@"export.json") atomically:YES],@"書き出し結果の記録を保存できません");
     }
@@ -538,6 +1363,48 @@ struct Batch {
         }
         Text cover=join(dir,@"cover.jpg");
         if(!s.cover&&[fm() fileExistsAtPath:cover]) s.cover=cover;
+    }
+    Text stemModelPath() const{
+        return join(library,@"Addons/Stems/bs-roformer-ep368-q8_0.gguf");
+    }
+    bool stemModelReady(std::string& reason){
+        lock_guard<mutex> lock(stemVerifyMutex);
+        if(stemVerifyDone){
+            reason=std::string(stemVerifyReason.UTF8String);
+            return stemVerifyOK;
+        }
+        stemVerifyDone=true;
+        stemVerifyOK=false;
+        Text path=stemModelPath();
+        if(!library.length||![fm() fileExistsAtPath:path]){
+            stemVerifyReason=@"model-unavailable";
+            reason="model-unavailable";
+            return false;
+        }
+        NSError *error=nil;
+        NSDictionary *attrs=[fm() attributesOfItemAtPath:path error:&error];
+        long long bytes=[attrs[NSFileSize] longLongValue];
+        if(!attrs||bytes!=stemRepair::kModelBytes){
+            stemVerifyReason=@"model-checksum";
+            reason="model-checksum";
+            return false;
+        }
+        try{
+            Text digest=sha256(path);
+            if(![digest isEqual:@(stemRepair::kModelSha256)]){
+                stemVerifyReason=@"model-checksum";
+                reason="model-checksum";
+                return false;
+            }
+        }catch(const exception&){
+            stemVerifyReason=@"model-checksum";
+            reason="model-checksum";
+            return false;
+        }
+        stemVerifyOK=true;
+        stemVerifyReason=@"";
+        reason="";
+        return true;
     }
     Audio restoreBandwidth(const Source& s,int i,Text work,double from,double to,const Audio* sourceAudio=nullptr){
         Text input=join(work,@"apollo-in-44k.wav"),output=join(work,@"apollo-out-44k.wav"),errors=join(work,@"apollo-stderr.log");
@@ -563,32 +1430,44 @@ struct Batch {
 #endif
         int runs=expectedApolloRuns(input);
         report(i,from+.01,@"帯域を復元中（Apollo）");
-        unique_lock<mutex> inference(apolloInferenceMutex,defer_lock);
-        while(!inference.try_lock()){
-            if(stopped()) throw Stopped{};
-            usleep(50000);
+        int status=0;
+        {
+            auto inference=acquireInference([&]{return stopped();});
+            report(i,from+.02,[NSString stringWithFormat:@"帯域を復元中（Apollo） 0 / %d チャンク",runs]);
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            {
+                const char *failIndex=getenv("CHIKA_TEST_INFERENCE_FAIL_INDEX");
+                if(failIndex&&*failIndex&&std::atoi(failIndex)==i+1)
+                    throw runtime_error("テスト用にApollo推論を失敗させました");
+                const char *hold=getenv("CHIKA_TEST_APOLLO_HOLD_MS");
+                if(hold&&*hold){
+                    const int ms=std::max(0,std::atoi(hold));
+                    for(int elapsed=0;elapsed<ms;elapsed+=50){
+                        if(stopped()) throw Stopped{};
+                        usleep(50000);
+                    }
+                }
+            }
+#endif
+            Text directory=NSProcessInfo.processInfo.arguments.firstObject.stringByStandardizingPath.stringByDeletingLastPathComponent;
+            if(!directory.isAbsolutePath) directory=join(fm().currentDirectoryPath,directory);
+            List args=@[
+                @"--task",@"s2s",@"--family",@"apollo",@"--mode",@"offline",@"--backend",@"metal",
+                @"--model",join(library,@"Addons/Apollo/apollo-orig.gguf"),
+                @"--audio",input,@"--out",output,@"--out-format",@"float32",
+                @"--request-option",@"audio_chunk_duration_sec=6",
+                @"--request-option",@"audio_chunk_overlap_sec=1",
+                @"--request-option",@"edge_pad_duration_sec=1",
+                @"--log"];
+            status=runApolloCli(join(directory,@"audiocpp_cli"),args,errors,[&]{return stopped();},[&](int done){
+                int clamped=min(done,runs);
+                double f=from+.02+(to-from-.02)*min(1.0,double(clamped)/runs);
+                report(i,f,[NSString stringWithFormat:@"帯域を復元中（Apollo） %d / %d チャンク",clamped,runs]);
+            });
         }
-        if(stopped()) throw Stopped{};
-        report(i,from+.02,[NSString stringWithFormat:@"帯域を復元中（Apollo） 0 / %d チャンク",runs]);
-        Text directory=NSProcessInfo.processInfo.arguments.firstObject.stringByStandardizingPath.stringByDeletingLastPathComponent;
-        if(!directory.isAbsolutePath) directory=join(fm().currentDirectoryPath,directory);
-        List args=@[
-            @"--task",@"s2s",@"--family",@"apollo",@"--mode",@"offline",@"--backend",@"metal",
-            @"--model",join(library,@"Addons/Apollo/apollo-orig.gguf"),
-            @"--audio",input,@"--out",output,@"--out-format",@"float32",
-            @"--request-option",@"audio_chunk_duration_sec=6",
-            @"--request-option",@"audio_chunk_overlap_sec=1",
-            @"--request-option",@"edge_pad_duration_sec=1",
-            @"--log"];
-        int status=runApolloCli(join(directory,@"audiocpp_cli"),args,errors,[&]{return stopped();},[&](int done){
-            int clamped=min(done,runs);
-            double f=from+.02+(to-from-.02)*min(1.0,double(clamped)/runs);
-            report(i,f,[NSString stringWithFormat:@"帯域を復元中（Apollo） %d / %d チャンク",clamped,runs]);
-        });
         if(status<0) throw Stopped{};
         if(status!=0) throw runtime_error("AI 帯域復元（Apollo）に失敗しました。追加データと空き容量を確認してください。");
         require([fm() fileExistsAtPath:output],@"AI 帯域復元（Apollo）の出力を作成できませんでした。");
-        inference.unlock();
         if(stopped()) throw Stopped{};
         report(i,to,@"帯域を復元中（Apollo）完了");
         Audio restored=decode(output,double(s.audio.size())/(rate*2));
@@ -660,22 +1539,409 @@ struct Batch {
         testCaptureAudio(capture,[NSString stringWithFormat:@"restore-48k-%d.f32",i+1],s.audio);
 #endif
         double apolloFrom=restoreMode?.56:.04;
+        if(preserveAirRequested&&apollo&&![outcome.restoreStatus isEqual:@"fallback"]){
+            outcome.havePreApolloHighShare=true;
+            outcome.preApolloHighShareDb=preserveAir::highBandShareDb(s.audio);
+        }
         if(apollo){
+            const bool localizedActive=localizedApolloRequested
+                &&![outcome.restoreStatus isEqual:@"fallback"];
+            Audio apolloBefore;
+            if(localizedActive) apolloBefore=s.audio;
             if(restoreMode&&reduced){
                 Audio restored=restoreBandwidth(s,i,tmp.path,apolloFrom,.68,&s.audio);
                 s.audio=std::move(restored);
                 outcome.apolloInput=@"reduced";
+            }else if(localizedActive){
+                // A localized mix must compare the same 48 kHz input b with
+                // Apollo's output a.  Do not reload the source file here.
+                Audio restored=restoreBandwidth(s,i,tmp.path,apolloFrom,.68,&s.audio);
+                s.audio=std::move(restored);
+                outcome.apolloInput=@"original";
             }else{
                 s.audio=restoreBandwidth(s,i,tmp.path,apolloFrom,.68);
                 outcome.apolloInput=@"original";
             }
-            outcome.apolloApplied=true;
+            outcome.apolloInferenceExecuted=true;
+            if(!localizedActive) outcome.apolloApplied=true;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            if(capture)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"apollo-normal48k-%d.f32",i+1],s.audio);
+#endif
+            if(localizedActive){
+                auto cancelLocalized=[&](){if(stopped()) throw Stopped{};};
+                auto progressLocalized=[&](double value){
+                    report(i,apolloFrom+.11+.03*value,@"Apolloを欠けた高域に限定中");
+                };
+                try{
+                    report(i,apolloFrom+.11,@"Apolloを欠けた高域に限定中");
+                    outcome.localizedReport=localizedApollo::process(
+                        s.audio,apolloBefore,true,true,cancelLocalized,progressLocalized);
+                    outcome.apolloApplied=outcome.localizedReport.applied;
+                }catch(const Stopped&){
+                    throw;
+                }catch(const exception&){
+                    outcome.localizedReport.reason="failed";
+                    throw;
+                }
+            }
         }
+        if(preserveAirRequested&&apollo&&![outcome.restoreStatus isEqual:@"fallback"]){
+            outcome.havePostApolloHighShare=true;
+            outcome.postApolloHighShareDb=preserveAir::highBandShareDb(s.audio);
+        }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        if(capture){
+            if(apollo)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"apollo-post48k-%d.f32",i+1],s.audio);
+            if(apollo&&localizedApolloRequested)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"localized-post48k-%d.f32",i+1],s.audio);
+        }
+#endif
         report(i,restoreMode?(apollo?.70:.60):(apollo?.70:.24),@"音質を調整中");
         if(hpf) highpass(s.audio);
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        if(capture)
+            testCaptureAudio(capture,[NSString stringWithFormat:@"post-hpf48k-%d.f32",i+1],s.audio);
+#endif
+        const double optionBase=restoreMode?(apollo?.70:.60):(apollo?.70:.24);
+        auto cancelOptions=[&](){if(stopped()) throw Stopped{};};
+        auto runSide=[&](Audio& target,sideClarity::Report& result){
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            {
+                const char *force=getenv("CHIKA_TEST_SIDE_FAIL");
+                const char *failIndex=getenv("CHIKA_TEST_SIDE_FAIL_INDEX");
+                const bool selectedFailure=!failIndex||!*failIndex||std::atoi(failIndex)==i+1;
+                if(force&&*force&&selectedFailure){
+                    result=sideClarity::Report();
+                    result.reason="failed";
+                    throw runtime_error("テスト用に左右の滲み抑制を失敗させました");
+                }
+            }
+#endif
+            sideClarity::Options options;
+            options.enabled=true;
+            double lastProgress=-1;
+            auto cancelSide=[&](){ if(stopped()) throw Stopped{}; };
+            auto progressSide=[&](double value){
+                if(value<lastProgress+.08&&value<1.0) return;
+                lastProgress=value;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+                const char *delay=getenv("CHIKA_TEST_SIDE_DELAY_MS");
+                if(delay&&*delay) usleep(static_cast<useconds_t>(std::max(0,std::atoi(delay)))*1000);
+#endif
+                report(i,optionBase+.02*value,@"左右の滲みを抑制中");
+            };
+            try{
+                report(i,optionBase,@"左右の滲みを抑制中");
+                result=sideClarity::process(target,options,cancelSide,progressSide);
+            }catch(const Stopped&){
+                throw;
+            }catch(const exception&){
+                result=sideClarity::Report();
+                result.reason="failed";
+                throw;
+            }
+        };
+        auto runSidePresence=[&](Audio& target,double progressBase,
+                                 sideClarity::Report& sideResult,
+                                 SpectralReport& presenceResult){
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            {
+                const char *force=getenv("CHIKA_TEST_SIDE_FAIL");
+                const char *failIndex=getenv("CHIKA_TEST_SIDE_FAIL_INDEX");
+                const bool selectedFailure=!failIndex||!*failIndex||std::atoi(failIndex)==i+1;
+                if(force&&*force&&selectedFailure){
+                    sideResult=sideClarity::Report();
+                    sideResult.reason="failed";
+                    throw runtime_error("テスト用に左右の滲み抑制を失敗させました");
+                }
+            }
+#endif
+            double lastProgress=-1;
+            auto progressCombined=[&](double value){
+                if(value<lastProgress+.08&&value<1.0) return;
+                lastProgress=value;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+                const char *delay=getenv("CHIKA_TEST_SIDE_DELAY_MS");
+                if(delay&&*delay) usleep(static_cast<useconds_t>(std::max(0,std::atoi(delay)))*1000);
+#endif
+                report(i,progressBase+.04*value,@"左右の滲みと中高域の濁りを抑制中");
+            };
+            try{
+                report(i,progressBase,@"左右の滲みと中高域の濁りを抑制中");
+                auto result=sidePresence::process(target,cancelOptions,progressCombined);
+                sideResult=result.side;
+                presenceResult=result.presence;
+            }catch(const Stopped&){
+                throw;
+            }catch(const exception&){
+                sideResult=sideClarity::Report();
+                sideResult.reason="failed";
+                presenceResult=SpectralReport();
+                presenceResult.reason="failed";
+                throw;
+            }
+        };
+        auto runPresence=[&](Audio& target,double progressBase,
+                             Text message)->SpectralReport{
+            auto progressPresence=[&](double value){
+                report(i,progressBase+.02*value,message);
+            };
+            return presence::process(target,true,false,cancelOptions,progressPresence);
+        };
+        auto runUpperSide=[&](Audio& target,double progressBase)->SpectralReport{
+            auto progressUpper=[&](double value){
+                report(i,progressBase+.02*value,@"超高域の広がりを整え中");
+            };
+            return upperSide::process(target,true,cancelOptions,progressUpper);
+        };
+
+        if([outcome.restoreStatus isEqual:@"fallback"]){
+            if(sideClarityRequested){ outcome.sideReport=sideClarity::Report(); outcome.sideReport.reason="restore-fallback"; }
+            if(upperSideRequested){ outcome.upperReport=SpectralReport(); outcome.upperReport.reason="restore-fallback"; }
+            if(presenceRequested){ outcome.presenceReport=SpectralReport(); outcome.presenceReport.reason="restore-fallback"; }
+            if(bodyRequested){ outcome.bodyReport=body::Report(); outcome.bodyReport.reason="restore-fallback"; }
+            if(preserveAirRequested){ outcome.airReport=preserveAir::Report(); outcome.airReport.reason="restore-fallback"; }
+            if(stemRepairRequested){ outcome.stemReport=stemRepair::Report(); outcome.stemReport.reason="restore-fallback"; }
+            if(localizedApolloRequested){
+                outcome.localizedReport.inferenceExecuted=apollo;
+                outcome.localizedReport.reason="restore-fallback";
+            }
+        }else{
+            // The 2mix base path is always computed.  If separation is
+            // adopted, only the selected instrumental correction ranges are
+            // cross-faded from this base (never stacked on top of it).
+            Audio stemMixture;
+            if(stemRepairRequested) stemMixture=s.audio;
+            if(sideClarityRequested&&presenceRequested){
+                runSidePresence(s.audio,optionBase+.02,
+                                outcome.sideReport,outcome.presenceReport);
+            }else{
+                if(sideClarityRequested) runSide(s.audio,outcome.sideReport);
+                if(presenceRequested){
+                    outcome.presenceReport=runPresence(
+                        s.audio,optionBase+.03,@"中高域の濁りを抑制中");
+                }
+            }
+            if(upperSideRequested)
+                outcome.upperReport=runUpperSide(s.audio,optionBase+.05);
+            outcome.baseSpectralProcessed=true;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            if(capture)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"post-base-options48k-%d.f32",i+1],s.audio);
+#endif
+
+            if(stemRepairRequested){
+                const bool suspected=presence::hasEligibleBlocks(stemMixture,[&]{if(stopped()) throw Stopped{};});
+                if(!suspected){
+                    outcome.stemReport.reason="no-overlap-suspected";
+                }else{
+                    std::string why;
+                    bool modelReady=stemModelReady(why);
+                    std::string blockedReason=modelReady?std::string():why;
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+                    if(modelReady){
+                        const char *force=getenv("CHIKA_TEST_STEM_FAIL");
+                        if(force&&*force){
+                            blockedReason="runtime-failed";
+                            modelReady=false;
+                        }
+                    }
+#endif
+                    if(!modelReady){
+                        outcome.stemReport.reason=blockedReason;
+                    }else{
+                        Staging stemWork(tmp.path);
+                        const Text stemDir=stemWork.path;
+                        const Text stemInput=join(stemDir,@"stem-input-44k.wav");
+                        const Text stemOutput=join(stemDir,@"stems");
+                        const Text stemErrors=join(stemDir,@"stem-stderr.log");
+                        mkdirs(stemOutput);
+                        bool runtimeOK=false;
+                        try{
+                            report(i,optionBase+.06,@"歌と伴奏を分離中（BS-RoFormer）");
+                            NSMutableArray *convertArgs=[baseArgs() mutableCopy];
+                            [convertArgs addObjectsFromArray:pcmArgs()];
+                            [convertArgs addObjectsFromArray:@[
+                                @"-vn",@"-sn",@"-dn",@"-map",@"0:a:0",
+                                @"-map_metadata",@"-1",@"-map_chapters",@"-1",
+                                @"-ar",@"44100",@"-c:a",@"pcm_f32le",stemInput]];
+                            runTool(@"ffmpeg",convertArgs,&stemMixture);
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+                            const char *delay=getenv("CHIKA_TEST_STEM_DELAY_MS");
+                            if(delay&&*delay){
+                                const int ms=std::max(0,std::atoi(delay));
+                                for(int elapsed=0;elapsed<ms;elapsed+=100){
+                                    if(stopped()) throw Stopped{};
+                                    usleep(100000);
+                                }
+                            }
+#endif
+                            if(stopped()) throw Stopped{};
+                            int status=0;
+                            {
+                                auto inference=acquireInference([&]{return stopped();});
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+                                {
+                                    const char *failIndex=getenv("CHIKA_TEST_STEM_INFERENCE_FAIL_INDEX");
+                                    if(failIndex&&*failIndex&&std::atoi(failIndex)==i+1)
+                                        throw runtime_error("テスト用にステム推論を失敗させました");
+                                }
+#endif
+                                Text directory=NSProcessInfo.processInfo.arguments.firstObject
+                                    .stringByStandardizingPath.stringByDeletingLastPathComponent;
+                                if(!directory.isAbsolutePath)
+                                    directory=join(fm().currentDirectoryPath,directory);
+                                List cliArgs=@[
+                                    @"--task",@"sep",@"--family",@"bs_roformer",
+                                    @"--model",stemModelPath(),
+                                    @"--backend",@"metal",
+                                    @"--audio",stemInput,@"--out-dir",stemOutput,
+                                    @"--session-option",@"bs_roformer.num_overlap=4",
+                                    @"--threads",@"4",@"--log"];
+                                status=runApolloCli(
+                                    join(directory,@"audiocpp_cli"),cliArgs,stemErrors,
+                                    [&]{return stopped();},[&](int){},@"歌と伴奏の分離");
+                            }
+                            if(status<0) throw Stopped{};
+                            outcome.stemReport.inferenceExecuted=true;
+                            outcome.stemReport.backend="metal";
+                            runtimeOK=(status==0);
+                            if(!runtimeOK) outcome.stemReport.reason="runtime-failed";
+                        }catch(const Stopped&){
+                            throw;
+                        }catch(const exception&){
+                            outcome.stemReport.reason="runtime-launch-failed";
+                        }
+                        if(runtimeOK){
+                            Text vocalPath=join(stemOutput,@"vocals.wav");
+                            Text instrumentalPath=join(stemOutput,@"instrumental.wav");
+                            if(![fm() fileExistsAtPath:vocalPath]||
+                               ![fm() fileExistsAtPath:instrumentalPath]){
+                                outcome.stemReport.reason="output-missing";
+                            }else{
+                                Audio vocals, instrumental;
+                                bool decoded=true;
+                                try{
+                                    const double seconds=double(stemMixture.size()/2)/double(rate);
+                                    vocals=decode(vocalPath,seconds);
+                                    instrumental=decode(instrumentalPath,seconds);
+                                }catch(const exception&){
+                                    decoded=false;
+                                }
+                                if(!decoded){
+                                    outcome.stemReport.reason="decode-failed";
+                                }else{
+                                    if(!stemRepair::alignStems(stemMixture,vocals,instrumental,
+                                                               size_t(rate/10),outcome.stemReport)){
+                                        outcome.stemReport.reason="length-mismatch";
+                                    }else{
+                                        stemRepair::validate(stemMixture,vocals,instrumental,outcome.stemReport);
+                                        if(outcome.stemReport.reason=="valid"){
+                                            Audio instrumentalOriginal=instrumental;
+                                            sideClarity::Report stemSide;
+                                            SpectralReport stemTone;
+                                            if(sideClarityRequested){
+                                                runSidePresence(instrumental,optionBase+.07,
+                                                                stemSide,stemTone);
+                                            }else{
+                                                stemTone=runPresence(
+                                                    instrumental,optionBase+.07,
+                                                    @"伴奏の中高域を補正中");
+                                            }
+                                            SpectralReport stemUpper;
+                                            if(upperSideRequested)
+                                                stemUpper=runUpperSide(instrumental,optionBase+.08);
+                                            outcome.stemToneReport=stemTone;
+                                            outcome.stemSideReport=stemSide;
+                                            outcome.stemUpperReport=stemUpper;
+                                            outcome.stemReport.instrumentalToneApplied=stemTone.applied;
+                                            outcome.stemReport.instrumentalToneEligibleBlocks=stemTone.eligibleBlocks;
+                                            outcome.stemReport.instrumentalToneSeconds=stemTone.appliedSeconds;
+                                            const auto blended=stemBlend::apply(
+                                                s.audio,stemMixture,instrumental,instrumentalOriginal);
+                                            if(!blended.ok){
+                                                outcome.stemReport.reason="invalid-audio";
+                                            }else{
+                                                outcome.stemReport.applied=blended.applied;
+                                                outcome.stemReport.reason=blended.reason;
+                                                outcome.stemReport.changedFrames
+                                                    =int(blended.changedFromInputFrames);
+                                                outcome.stemReport.changedSeconds
+                                                    =blended.changedFromInputSeconds;
+                                                outcome.stemReport.changedFromInputSeconds
+                                                    =blended.changedFromInputSeconds;
+                                                outcome.stemReport.changedFromBaseSeconds
+                                                    =blended.changedFromBaseSeconds;
+                                                outcome.stemReport.maxSampleDelta
+                                                    =blended.maxSampleDelta;
+                                                outcome.stemReport.maxDeltaRmsDb
+                                                    =blended.maxDeltaRmsDb;
+                                                outcome.stemReport.adoptionRangeCount
+                                                    =blended.adoptionRangeCount;
+                                                outcome.stemReport.adoptionSeconds
+                                                    =blended.adoptionSeconds;
+                                                outcome.stemReport.adoptionInfluenceSeconds
+                                                    =blended.adoptionInfluenceSeconds;
+                                                outcome.stemReport.stemDeltaSeconds
+                                                    =blended.stemDeltaSeconds;
+                                                outcome.stemReport.adoptionFadeSeconds
+                                                    =blended.fadeSeconds;
+                                                outcome.stemReport.adoptionRanges
+                                                    =blended.adoptionRanges;
+                                                outcome.stemAdopted=blended.applied;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            if(capture&&stemRepairRequested)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"post-stem-blend48k-%d.f32",i+1],s.audio);
+#endif
+            if(bodyRequested){
+                auto progressBody=[&](double value){
+                    report(i,optionBase+.10+.02*value,@"中低域の厚みを補正中");
+                };
+                report(i,optionBase+.10,@"中低域の厚みを補正中");
+                outcome.bodyReport=body::process(s.audio,true,cancelOptions,progressBody);
+            }
+        }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+        if(capture)
+            testCaptureAudio(capture,[NSString stringWithFormat:@"pre-deharsh48k-%d.f32",i+1],s.audio);
+#endif
         if(deHarshPreset){
-            Audio clean=deHarsh(s.audio,deHarshPreset);
+            float cutoffOverride=0.f;
+            if(preserveAirRequested&&![outcome.restoreStatus isEqual:@"fallback"]){
+                outcome.airReport=preserveAir::evaluate(
+                    s.audio,deHarshPreset,apollo,
+                    outcome.havePreApolloHighShare,outcome.preApolloHighShareDb,
+                    outcome.havePostApolloHighShare,outcome.postApolloHighShareDb);
+                if(outcome.airReport.applied)
+                    cutoffOverride=float(outcome.airReport.cutoffAfterHz);
+            }
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            // Development-only control for the fixed-low-pass listening
+            // comparison.  It never enters the evaluation or release build and
+            // does not mark PreserveAir as applied.
+            if(const char *forced=getenv("CHIKA_TEST_FORCE_AIR_CUTOFF_HZ");
+               forced&&*forced){
+                const double hz=std::atof(forced);
+                if(hz>=1000.0&&hz<=24000.0) cutoffOverride=float(hz);
+            }
+#endif
+            Audio clean=deHarsh(s.audio,deHarshPreset,cutoffOverride);
             s.audio.swap(clean);
+#ifdef CHIKA_ENABLE_TEST_HOOKS
+            if(capture)
+                testCaptureAudio(capture,[NSString stringWithFormat:@"deharsh-post48k-%d.f32",i+1],s.audio);
+#endif
         }
         Audio audio;
         if(preset>=0){
@@ -730,6 +1996,13 @@ struct Batch {
         if(deHarshPreset) variant=[variant stringByAppendingString:[@"・トゲ抜き" stringByAppendingString:deHarshLabel(deHarshPreset)]];
         if(apollo) variant=[variant stringByAppendingString:@"・帯域復元"];
         if(restoreMode) variant=[variant stringByAppendingString:@"・リストア β"];
+        if(sideClarityRequested) variant=[variant stringByAppendingString:@"・左右の滲み抑制"];
+        if(upperSideRequested) variant=[variant stringByAppendingString:@"・超高域の広がり"];
+        if(preserveAirRequested) variant=[variant stringByAppendingString:@"・高域の抜け"];
+        if(presenceRequested) variant=[variant stringByAppendingString:@"・中高域の濁り"];
+        if(bodyRequested) variant=[variant stringByAppendingString:@"・中低域の厚み"];
+        if(localizedApolloRequested) variant=[variant stringByAppendingString:@"・Apollo限定"];
+        if(stemRepairRequested) variant=[variant stringByAppendingString:@"・2ステム補正"];
         s.tags[@"album"]=[NSString stringWithFormat:@"%@ [%@]",s.tags[@"album"],variant];
         if(prepared.empty()){
             Text temp=join(tmp.path,names[i]);
@@ -760,7 +2033,7 @@ struct Batch {
         outcome.peak=o.stats.peak;
         outcome.reduction=o.reduction;
         Text msg=[NSString stringWithFormat:@"%.1f LUFS · %.1f dBTP",o.stats.lufs,o.stats.peak];
-        NSMutableDictionary *info=outcomeInfo(i);
+        NSMutableDictionary *info=outcomeInfo(i,true);
         [info addEntriesFromDictionary:@{@"key":dest,@"lufs":@(o.stats.lufs),@"peak":@(o.stats.peak),
             @"reduction":@(o.reduction)}];
         report(i,1,msg,@"saved",info);
@@ -988,6 +2261,7 @@ int main(int argc,char **argv){
             if([request[@"measureOnly"] boolValue]){
                 require(!masteringModeIsRestore(request),@"基準曲の測定ではマスタリング方式を指定できません");
                 require(!exportBool(request,@"intraTrackLevel"),@"曲内音量補正は書き出しでのみ指定できます");
+                require(!parseRestoreOptions(request).any(),@"基準曲の測定では追加オプションを指定できません");
                 List paths=request[@"paths"];
                 require(paths.count==1,@"基準曲を1曲選んでください");
                 Text path=paths.firstObject;

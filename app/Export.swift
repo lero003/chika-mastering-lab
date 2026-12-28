@@ -2,6 +2,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 import CoreFoundation
 
+enum TrackOptionState {
+    case applied, skipped, paused, reverted, failed, notEvaluated
+
+    var label: String {
+        switch self {
+        case .applied: "適用"
+        case .skipped: "見送り"
+        case .paused: "休止"
+        case .reverted: "通常処理に復帰"
+        case .failed: "失敗"
+        case .notEvaluated: "未評価"
+        }
+    }
+
+}
+
 enum MasteringMode: String, CaseIterable, Identifiable, Sendable {
     case standard, restore
     var id: String { rawValue }
@@ -20,11 +36,39 @@ enum MasteringMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct TrackOutcome: Sendable, Equatable {
+    private struct OptionName: Sendable {
+        let key: String
+        let label: String
+        let applied: String
+        let skipped: String
+        let paused: String
+    }
+
+    private static let optionNames: [OptionName] = [
+        OptionName(key:"sideClarity", label:"左右の滲み",
+                   applied:"左右の滲みを抑制", skipped:"左右の滲み見送り", paused:"左右の滲み休止"),
+        OptionName(key:"upperSide", label:"超高域の広がり",
+                   applied:"超高域の広がりを調整", skipped:"超高域の広がり見送り", paused:"超高域の広がり休止"),
+        OptionName(key:"preserveAir", label:"高域の抜け",
+                   applied:"高域の抜けを保持", skipped:"高域の抜け見送り", paused:"高域の抜け休止"),
+        OptionName(key:"presence", label:"中高域の濁り",
+                   applied:"中高域の濁りを抑制", skipped:"中高域の濁り見送り", paused:"中高域の濁り休止"),
+        OptionName(key:"body", label:"中低域の厚み",
+                   applied:"中低域の厚みを補正", skipped:"中低域の厚み見送り", paused:"中低域の厚み休止"),
+        OptionName(key:"localizedApollo", label:"Apollo限定",
+                   applied:"Apolloを欠けた高域に限定", skipped:"Apollo限定を見送り", paused:"Apollo限定休止"),
+        OptionName(key:"stemRepair", label:"2ステム補正",
+                   applied:"歌と伴奏を分けて補正", skipped:"2ステム補正を見送り", paused:"2ステム補正休止"),
+    ]
+
     let mode: MasteringMode
     let restoreStatus: String
     let fallbackReason: String
+    let apolloRequested: Bool
     let apolloApplied: Bool
+    let apolloInferenceExecuted: Bool
     let apolloInput: String
+    let restoreOptions: RestoreOptionsEvent?
     let failed: Bool
     let error: String
 
@@ -32,15 +76,116 @@ struct TrackOutcome: Sendable, Equatable {
         mode = event.masteringMode.flatMap(MasteringMode.init(rawValue:)) ?? fallbackMode
         restoreStatus = event.restoreStatus ?? (failed ? "failed" : "")
         fallbackReason = event.fallbackReason ?? ""
+        apolloRequested = event.apolloRequested ?? false
         apolloApplied = event.apolloApplied ?? false
+        apolloInferenceExecuted = event.apolloInferenceExecuted
+            ?? event.restoreOptions?.localizedApollo?.inferenceExecuted
+            ?? apolloApplied
         apolloInput = event.apolloInput ?? ""
+        restoreOptions = event.restoreOptions
         self.failed = failed
         error = failed ? (event.message ?? "") : ""
     }
 
     var apolloText: String {
-        guard apolloApplied else { return "OFF" }
-        return apolloInput == "reduced" ? "軽減後の音声" : "原音"
+        if let localized = restoreOptions?.localizedApollo, localized.requested == true {
+            if restoreStatus == "fallback" {
+                return apolloApplied ? "Apollo: 通常使用（限定は休止）" : "Apollo: OFF"
+            }
+            if localized.inferenceExecuted == true {
+                return localized.applied == true ? "Apollo限定: 適用" : "Apollo限定: 見送り"
+            }
+            return apolloRequested ? "Apollo限定: 未実行" : "Apollo: OFF"
+        }
+        return apolloApplied ? "Apollo: 使用" : "Apollo: OFF"
+    }
+
+    var hasRestoreOptionRecord: Bool { restoreOptions != nil }
+    var requestedOptionCount: Int? {
+        guard let restoreOptions else { return nil }
+        return restoreOptions.requestedOptions.count
+    }
+    var appliedOptionCount: Int {
+        guard let restoreOptions else { return 0 }
+        return restoreOptions.requestedOptions.filter { $0.event.applied == true }.count
+    }
+    private static let revertedReasons: Set<String> = [
+        "runtime-failed", "runtime-launch-failed", "output-missing", "decode-failed",
+        "length-mismatch", "invalid-audio", "abnormal-peak", "resynthesis-residual",
+        "remix-correlation", "polarity", "channel-swap", "delay", "delay-unmeasurable",
+        "separation-leak", "level-balance",
+    ]
+    func optionState(for key: String, event: RestoreOptionEvent) -> TrackOptionState {
+        if failed {
+            return event.reason == "failed" ? .failed : .notEvaluated
+        }
+        if event.reason == "restore-fallback"
+            || (restoreStatus == "fallback" && event.applied != true) {
+            return .paused
+        }
+        if event.applied == true { return .applied }
+        if event.reason == "failed" { return .failed }
+        if key == "stemRepair", let reason = event.reason,
+           Self.revertedReasons.contains(reason) {
+            return .reverted
+        }
+        if event.reason == nil || event.reason == ""
+            || event.reason == "not-processed" || event.reason == "not-run" {
+            return .notEvaluated
+        }
+        return .skipped
+    }
+
+    private var requestedEntries: [(OptionName, RestoreOptionEvent)] {
+        guard let restoreOptions else { return [] }
+        let events = Dictionary(uniqueKeysWithValues: restoreOptions.requestedOptions.map { ($0.key, $0.event) })
+        return Self.optionNames.compactMap { name in
+            guard let event = events[name.key] else { return nil }
+            return (name, event)
+        }
+    }
+
+    var sideClarity: RestoreOptionEvent? { restoreOptions?.sideClarity }
+    var sideClarityRequested: Bool { sideClarity?.requested == true }
+    var sideClarityApplied: Bool { sideClarity?.applied == true }
+
+    var restoreOptionText: String {
+        let events = Dictionary(uniqueKeysWithValues:
+            (restoreOptions?.requestedOptions ?? []).map { ($0.key, $0.event) })
+        guard let event = events["sideClarity"] else { return "" }
+        if event.applied == true { return "左右の滲みを抑制" }
+        if restoreStatus == "fallback" { return "左右の滲み休止" }
+        return "左右の滲み見送り"
+    }
+
+    var restoreOptionDetail: String? {
+        guard let sideClarity, !sideClarityApplied else { return nil }
+        let text = sideClarity.reasonText ?? ""
+        return text.isEmpty ? nil : text
+    }
+
+    var restoreOptionDetails: [String] {
+        requestedEntries.compactMap { name, event in
+            guard event.applied != true else { return nil }
+            let text = event.reasonText ?? ""
+            return text.isEmpty ? nil : "\(name.label): \(text)"
+        }
+    }
+
+    var requestedRestoreOptionKeys: [String] {
+        requestedEntries.map { $0.0.key }
+    }
+
+    func restoreOptionApplied(_ key: String) -> Bool {
+        requestedEntries.first(where: { $0.0.key == key })?.1.applied == true
+    }
+
+    var restoreOptionStatuses: [String] {
+        requestedEntries.map { name, event in
+            if event.applied == true { return name.applied }
+            if restoreStatus == "fallback" { return name.paused }
+            return name.skipped
+        }
     }
 
     var statusLine: String {
@@ -48,7 +193,7 @@ struct TrackOutcome: Sendable, Equatable {
             let reason = error.isEmpty ? "書き出せませんでした" : error
             return "\(mode.name): 失敗 — \(reason)"
         }
-        guard mode == .restore else { return "\(mode.name) ・ Apollo: \(apolloText)" }
+        guard mode == .restore else { return "\(mode.name) ・ \(apolloText)" }
         let state: String
         switch restoreStatus {
         case "reduced": state = "軽減あり"
@@ -57,7 +202,10 @@ struct TrackOutcome: Sendable, Equatable {
             state = "標準に戻して保存" + (fallbackReason.isEmpty ? "" : "（\(fallbackReason)）")
         default: state = restoreStatus.isEmpty ? "処理済み" : restoreStatus
         }
-        return "\(mode.name): \(state) ・ Apollo: \(apolloText)"
+        var line = "\(mode.name): \(state) ・ \(apolloText)"
+        let statuses = restoreOptionStatuses
+        if !statuses.isEmpty { line += " ・ " + statuses.joined(separator: " ・ ") }
+        return line
     }
 }
 
@@ -185,12 +333,14 @@ struct SourceScan: Sendable {
     var destination: URL
     @ObservationIgnored private let defaults: UserDefaults
     let addon: ApolloAddon
+    let stemAddon: StemAddon
     static let formats = ["alac","wav","flac","mp3"]
-    static let protectedDestinationMessage = "アプリのデータフォルダ（試聴ライブラリ・analysis・Apollo）は保存先にできません。別のフォルダを選んでください。"
+    static let protectedDestinationMessage = "アプリのデータフォルダ（試聴ライブラリ・analysis・追加アドオン）は保存先にできません。別のフォルダを選んでください。"
     var masteringMode: MasteringMode = .standard {
         didSet {
             defaults.set(masteringMode.rawValue,forKey:"exportMasteringMode")
-            if oldValue != masteringMode,busy == false,scanning == false,measuring == false,addon.isDownloading == false {
+            if oldValue != masteringMode,busy == false,scanning == false,measuring == false,
+               addon.isDownloading == false,stemAddon.isDownloading == false {
                 reset()
             }
         }
@@ -224,11 +374,49 @@ struct SourceScan: Sendable {
     var intraTrackLevel: Bool {
         didSet {
             defaults.set(intraTrackLevel,forKey:"exportIntraTrackLevel")
-            if oldValue != intraTrackLevel,busy == false,scanning == false,measuring == false,addon.isDownloading == false {
+            if oldValue != intraTrackLevel,busy == false,scanning == false,measuring == false,
+               addon.isDownloading == false,stemAddon.isDownloading == false {
                 reset()
             }
         }
     }
+    /// Stored preference for the first restore-beta option.  It is preserved
+    /// while スタンダード is selected, and only sent to the engine in a
+    /// restore-beta export.
+    var sideClarity: Bool {
+        didSet { persistRestoreOption(sideClarity,key:"exportSideClarity",old:oldValue) }
+    }
+    var upperSide: Bool {
+        didSet { persistRestoreOption(upperSide,key:"exportUpperSide",old:oldValue) }
+    }
+    var preserveAir: Bool {
+        didSet { persistRestoreOption(preserveAir,key:"exportPreserveAir",old:oldValue) }
+    }
+    var presence: Bool {
+        didSet { persistRestoreOption(presence,key:"exportPresence",old:oldValue) }
+    }
+    var body: Bool {
+        didSet { persistRestoreOption(body,key:"exportBody",old:oldValue) }
+    }
+    var localizedApollo: Bool {
+        didSet { persistRestoreOption(localizedApollo,key:"exportLocalizedApollo",old:oldValue) }
+    }
+    var stemRepair: Bool {
+        didSet { persistRestoreOption(stemRepair,key:"exportStemRepair",old:oldValue) }
+    }
+    var activeRestoreOptions: [String: Bool] {
+        guard masteringMode == .restore else { return [:] }
+        var options: [String: Bool] = [:]
+        if sideClarity { options["sideClarity"] = true }
+        if upperSide { options["upperSide"] = true }
+        if preserveAir, deHarsh != .off { options["preserveAir"] = true }
+        if presence { options["presence"] = true }
+        if body { options["body"] = true }
+        if localizedApollo, addon.isInstalled, apollo { options["localizedApollo"] = true }
+        if stemRepair, stemAddon.isInstalled { options["stemRepair"] = true }
+        return options
+    }
+    var activeRestoreOptionCount: Int { activeRestoreOptions.count }
     private(set) var matchedLevel: Double?
     var highpass: Bool { didSet { defaults.set(highpass,forKey:"exportHighpass") } }
     var format: String { didSet { defaults.set(format,forKey:"exportFormat") } }
@@ -237,10 +425,11 @@ struct SourceScan: Sendable {
         masteringMode == .standard && setting == .natural && deHarsh == Self.defaultDeHarsh
             && deHarshStrength == Self.defaultDeHarsh && !apollo && target == Self.defaultTarget
             && highpass == Self.defaultHighpass && matchSelection == Self.defaultMatchSelection
-            && !intraTrackLevel && format == "alac"
+            && !intraTrackLevel && !sideClarity && !upperSide && !preserveAir
+            && !presence && !body && !localizedApollo && !stemRepair && format == "alac"
     }
     func restoreDefaults() {
-        guard !busy,!measuring,!addon.isDownloading else { return }
+        guard !controlsLocked else { return }
         masteringMode = .standard
         setting = .natural
         deHarshStrength = .gentle
@@ -250,6 +439,13 @@ struct SourceScan: Sendable {
         format = "alac"
         matchSelection = Self.defaultMatchSelection
         intraTrackLevel = false
+        sideClarity = false
+        upperSide = false
+        preserveAir = false
+        presence = false
+        body = false
+        localizedApollo = false
+        stemRepair = false
         highpass = Self.defaultHighpass
         reset()
     }
@@ -280,6 +476,17 @@ struct SourceScan: Sendable {
         guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
         return value as? Bool
     }
+    private func persistRestoreOption(_ value: Bool, key: String, old: Bool) {
+        // Replacing the key first also repairs an old integer/string value
+        // when the user explicitly toggles an option.
+        defaults.removeObject(forKey: key)
+        defaults.set(value, forKey: key)
+        if old != value,
+           busy == false, scanning == false, measuring == false,
+           addon.isDownloading == false, stemAddon.isDownloading == false {
+            reset()
+        }
+    }
     var appliedSettingChips: [String] {
         var chips:[String] = []
         if masteringMode == .restore { chips.append("リストア β") }
@@ -290,6 +497,14 @@ struct SourceScan: Sendable {
         chips.append(Self.signedLevel(effectiveTarget) + " LUFS")
         if matchSelection && selected.count >= 2 { chips.append("音量統一") }
         if intraTrackLevel { chips.append("曲内音量補正") }
+        let restoreOptions=activeRestoreOptions
+        if restoreOptions["sideClarity"] == true { chips.append("左右の滲み抑制") }
+        if restoreOptions["upperSide"] == true { chips.append("超高域の広がり") }
+        if restoreOptions["preserveAir"] == true { chips.append("高域の抜け") }
+        if restoreOptions["presence"] == true { chips.append("中高域の濁り抑制") }
+        if restoreOptions["body"] == true { chips.append("中低域の厚み") }
+        if restoreOptions["localizedApollo"] == true { chips.append("Apollo限定") }
+        if restoreOptions["stemRepair"] == true { chips.append("2ステム補正") }
         chips.append(format.uppercased())
         return chips
     }
@@ -352,7 +567,9 @@ struct SourceScan: Sendable {
         if failures.isEmpty && runTotal > 0 && written.count >= runTotal { return .completed }
         return failures.isEmpty ? .failed : .partial
     }
-    var locked: Bool { busy || scanning || addon.isDownloading }
+    var locked: Bool {
+        busy || scanning || addon.isDownloading || stemAddon.isDownloading || stemAddon.isVerifying
+    }
     var controlsLocked: Bool { locked || measuring }
     var sourceTitle: String {
         if source.count==1 { return source[0].lastPathComponent }
@@ -362,11 +579,14 @@ struct SourceScan: Sendable {
         if source.count==1 { return source[0].path }
         return source.isEmpty ? "複数の曲やフォルダをドロップできます" : source.map(\.lastPathComponent).joined(separator:"  ·  ")
     }
-    init(root:URL=Storage.music, defaults:UserDefaults = .standard, addon:ApolloAddon? = nil) {
+    init(root:URL=Storage.music, defaults:UserDefaults = .standard,
+         addon:ApolloAddon? = nil, stemAddon:StemAddon? = nil) {
         self.root=root
         self.defaults=defaults
         let resolvedAddon=addon ?? ApolloAddon()
         self.addon=resolvedAddon
+        let resolvedStem=stemAddon ?? StemAddon(root:resolvedAddon.root)
+        self.stemAddon=resolvedStem
         setting=Correction(rawValue:defaults.string(forKey:"exportCorrection") ?? "") ?? .natural
         let savedDeHarsh=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarsh") ?? "")
         let savedStrength=DeHarsh(rawValue:defaults.string(forKey:"exportDeHarshStrength") ?? "")
@@ -389,9 +609,30 @@ struct SourceScan: Sendable {
         masteringMode=MasteringMode(rawValue:defaults.string(forKey:"exportMasteringMode") ?? "") ?? .standard
         matchSelection=(defaults.object(forKey:"exportMatchSelection") as? NSNumber)?.boolValue ?? Self.defaultMatchSelection
         intraTrackLevel=Self.storedBoolean(defaults,"exportIntraTrackLevel") ?? false
+        sideClarity=Self.storedBoolean(defaults,"exportSideClarity") ?? false
+        upperSide=Self.storedBoolean(defaults,"exportUpperSide") ?? false
+        preserveAir=Self.storedBoolean(defaults,"exportPreserveAir") ?? false
+        presence=Self.storedBoolean(defaults,"exportPresence") ?? false
+        body=Self.storedBoolean(defaults,"exportBody") ?? false
+        let storedLocalized=Self.storedBoolean(defaults,"exportLocalizedApollo") ?? false
+        localizedApollo=resolvedAddon.isInstalled ? storedLocalized : false
+        if !resolvedAddon.isInstalled,storedLocalized {
+            defaults.set(false,forKey:"exportLocalizedApollo")
+        }
+        let storedStem=Self.storedBoolean(defaults,"exportStemRepair") ?? false
+        // A startup SHA-256 check is asynchronous.  Preserve the saved
+        // preference while it runs, but do not activate the option until the
+        // installed phase is reached.
+        let stemPending=resolvedStem.isInstalled||resolvedStem.isVerifying
+        stemRepair=stemPending ? storedStem : false
+        if !stemPending,storedStem {
+            defaults.set(false,forKey:"exportStemRepair")
+        }
         let fallback=root.appending(path:"output",directoryHint:.isDirectory)
         if let saved=defaults.url(forKey:"masterDestination"),
-           !AppDataSafety.isProtectedDestination(saved,addonRoot:resolvedAddon.root,addonFolder:resolvedAddon.folderURL) {
+           !AppDataSafety.isProtectedDestination(
+                saved,addonRoot:resolvedAddon.root,addonFolder:resolvedAddon.folderURL,
+                extraAddonFolders:[resolvedStem.folderURL]) {
             destination=saved
         } else {
             destination=fallback
@@ -425,8 +666,16 @@ struct SourceScan: Sendable {
         failures=[:]
         issues=scanWarnings
     }
+    /// Selection changes clear the previous result, but must wait for the
+    /// same controls as every other input/setup action (including both model
+    /// verification states and active processing).
+    func toggleSelection(_ url: URL) {
+        guard !controlsLocked else { return }
+        reset()
+        if selected.contains(url) { selected.remove(url) } else { selected.insert(url) }
+    }
     func load(_ items:[URL],adding:Bool=false) {
-        guard !busy, !items.isEmpty else { return }
+        guard !controlsLocked, !items.isEmpty else { return }
         started=true
         filesRevision += 1
         let previousFiles=adding ? files : []
@@ -461,7 +710,7 @@ struct SourceScan: Sendable {
     }
     func chooseSource() { chooseSource(adding:false) }
     func chooseSource(adding:Bool) {
-        guard !busy, !addon.isDownloading else { return }
+        guard !controlsLocked else { return }
         let panel=NSOpenPanel()
         panel.canChooseFiles=true
         panel.canChooseDirectories=true
@@ -473,7 +722,7 @@ struct SourceScan: Sendable {
         panel.begin { if $0 == .OK { self.load(panel.urls,adding:adding) } }
     }
     func chooseDestination() {
-        guard !busy, !addon.isDownloading else { return }
+        guard !controlsLocked else { return }
         let panel=NSOpenPanel()
         panel.canChooseFiles=false
         panel.canChooseDirectories=true
@@ -483,7 +732,9 @@ struct SourceScan: Sendable {
         panel.message="選んだフォルダ内に、日時・補正名・目標音量・形式ごとに新しいフォルダを作成します。"
         panel.begin { result in
             guard result == .OK, let url=panel.url else { return }
-            guard !AppDataSafety.isProtectedDestination(url,addonRoot:self.addon.root,addonFolder:self.addon.folderURL) else {
+            guard !AppDataSafety.isProtectedDestination(
+                url,addonRoot:self.addon.root,addonFolder:self.addon.folderURL,
+                extraAddonFolders:[self.stemAddon.folderURL]) else {
                 self.reset()
                 self.message=Self.protectedDestinationMessage
                 self.issues.append(self.message)
@@ -495,6 +746,7 @@ struct SourceScan: Sendable {
         }
     }
     func chooseReference() {
+        guard !controlsLocked else { return }
         let panel=NSOpenPanel()
         panel.prompt="音量を測定"
         panel.message="CDから取り込んだ曲など、音量の基準にするファイルを1曲選んでください。"
@@ -504,7 +756,7 @@ struct SourceScan: Sendable {
         }
     }
     func measureReference(_ file:URL) {
-        guard !busy,!measuring,!addon.isDownloading,target==Self.cdTarget else { return }
+        guard !controlsLocked,target==Self.cdTarget else { return }
         reset()
         reference = .measuring
         Task {
@@ -522,7 +774,7 @@ struct SourceScan: Sendable {
         }
     }
     func clearReference() {
-        guard !busy,!measuring,!addon.isDownloading else { return }
+        guard !controlsLocked else { return }
         reference = .none
         reset()
     }
@@ -531,12 +783,15 @@ struct SourceScan: Sendable {
         let list=files.filter { selected.contains($0) }
         guard !list.isEmpty else { return }
         reset()
-        guard !AppDataSafety.isProtectedDestination(destination,addonRoot:addon.root,addonFolder:addon.folderURL) else {
+        guard !AppDataSafety.isProtectedDestination(
+            destination,addonRoot:addon.root,addonFolder:addon.folderURL,
+            extraAddonFolders:[stemAddon.folderURL]) else {
             message=Self.protectedDestinationMessage
             issues.append(message)
             return
         }
         let mode=masteringMode
+        let restoreOptions=activeRestoreOptions
         runMode=mode
         runTotal=list.count
         let manager=FileManager.default
@@ -561,7 +816,8 @@ struct SourceScan: Sendable {
                 try await work.run(list.map(\.path),known:[],destination:destination,preset:setting.rawValue,deHarsh:deHarsh.rawValue,
                                    target:target,highpass:highpass,format:format,referenceLUFS:reference.target,apollo:apollo,
                                    libraryRoot:addon.root,matchSelection:matchSelection && list.count>1,
-                                   masteringMode:mode.rawValue,intraTrackLevel:intraTrackLevel) { event in
+                                   masteringMode:mode.rawValue,intraTrackLevel:intraTrackLevel,
+                                   restoreOptions:restoreOptions) { event in
                     let n=event.index ?? 0
                     let original=list.indices.contains(n-1) ? list[n-1] : nil
                     self.progress=event.progress ?? self.progress
@@ -576,7 +832,12 @@ struct SourceScan: Sendable {
                     case "progress":
                         if let original { self.active.insert(original) }
                         if self.current == nil { self.current=original }
-                        if let message=event.message,message.hasPrefix("帯域") || message.hasPrefix("選んだ曲") || message.hasPrefix("ノイズ軽減") {
+                        if let message=event.message,
+                           message.hasPrefix("帯域") || message.hasPrefix("選んだ曲")
+                            || message.hasPrefix("ノイズ軽減") || message.hasPrefix("左右の滲み")
+                            || message.hasPrefix("超高域") || message.hasPrefix("中高域")
+                            || message.hasPrefix("中低域") || message.hasPrefix("歌と伴奏")
+                            || message.hasPrefix("伴奏") || message.hasPrefix("Apolloを欠けた") {
                             self.phase=message
                         } else {
                             self.phase="完了 \(self.written.count+self.failures.count) / \(list.count) 曲　処理中 \(self.active.count) 曲"
@@ -626,6 +887,24 @@ struct SourceScan: Sendable {
                 if reduced>0 { parts.append("軽減あり \(reduced)") }
                 if off>0 { parts.append("全区間見送り \(off)") }
                 if fallback>0 { parts.append("標準に戻して保存 \(fallback)") }
+                let optionNames: [(String,String,String)] = [
+                    ("sideClarity","滲み抑制","滲み見送り"),
+                    ("upperSide","超高域調整","超高域見送り"),
+                    ("preserveAir","高域の抜け保持","高域の抜け見送り"),
+                    ("presence","中高域の濁り抑制","中高域の濁り見送り"),
+                    ("body","中低域の厚み補正","中低域の厚み見送り"),
+                    ("localizedApollo","Apollo限定","Apollo限定見送り"),
+                    ("stemRepair","2ステム補正","2ステム補正見送り"),
+                ]
+                for (key, appliedLabel, skipLabel) in optionNames {
+                    let requested=saved.filter { $0.requestedRestoreOptionKeys.contains(key) }.count
+                    guard requested>0 else { continue }
+                    let applied=saved.filter { $0.restoreOptionApplied(key) }.count
+                    parts.append("\(appliedLabel) \(applied)")
+                    if applied < requested {
+                        parts.append("\(skipLabel) \(requested-applied)")
+                    }
+                }
                 if !failures.isEmpty { parts.append("失敗 \(failures.count)") }
                 if !parts.isEmpty { summary+="　"+parts.joined(separator:" ・ ") }
             } else if !failures.isEmpty {
@@ -644,19 +923,54 @@ struct SourceScan: Sendable {
     }
 
     func startApolloDownload() {
-        guard !busy, !scanning, !measuring, !addon.isInstalled, !addon.isDownloading else { return }
+        guard !busy, !scanning, !measuring, !addon.isInstalled, !addon.isDownloading,
+              !stemAddon.isDownloading, !stemAddon.isVerifying else { return }
         addon.beginInstall()
     }
 
     func deleteApolloAddon(queueBusy: Bool = false) {
-        guard !busy, !addon.isDownloading, !queueBusy else { return }
+        guard !busy, !addon.isDownloading, !stemAddon.isDownloading,
+              !stemAddon.isVerifying, !queueBusy else { return }
         if AppDataSafety.containsExportedWorks(in:addon.folderURL) {
             message="Apollo フォルダに書き出した作品が含まれるため削除できません。作品を別の場所へ移してください。"
             issues.append(message)
             return
         }
         addon.delete()
-        if !addon.isInstalled { apollo = false }
+        if !addon.isInstalled {
+            apollo = false
+            localizedApollo = false
+        }
+        reset()
+    }
+
+    func startStemDownload() {
+        guard !busy, !scanning, !measuring, !stemAddon.isInstalled,
+              !stemAddon.isDownloading, !stemAddon.isVerifying,
+              !addon.isDownloading else { return }
+        stemAddon.beginInstall()
+    }
+
+    /// Called when the background startup verification settles.  A failed
+    /// verification must not leave a saved ON value active, while a
+    /// successful one keeps the saved value and enables the option.
+    func reconcileStemVerification() {
+        guard !stemAddon.isVerifying, !stemAddon.isDownloading else { return }
+        if !stemAddon.isInstalled && stemRepair {
+            stemRepair = false
+        }
+    }
+
+    func deleteStemAddon(queueBusy: Bool = false) {
+        guard !busy, !addon.isDownloading, !stemAddon.isDownloading,
+              !stemAddon.isVerifying, !queueBusy else { return }
+        if AppDataSafety.containsExportedWorks(in:stemAddon.folderURL) {
+            message="2ステム補正フォルダに書き出した作品が含まれるため削除できません。作品を別の場所へ移してください。"
+            issues.append(message)
+            return
+        }
+        stemAddon.delete()
+        if !stemAddon.isInstalled { stemRepair = false }
         reset()
     }
 

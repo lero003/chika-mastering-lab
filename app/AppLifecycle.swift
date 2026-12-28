@@ -14,6 +14,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     private var activeWork: Bool {
         queue?.busy == true || session?.busy == true || session?.addon.isDownloading == true ||
+            session?.stemAddon.isDownloading == true ||
             preview?.hasRunningJobs == true
     }
 
@@ -30,6 +31,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         queue?.cancel()
         session?.stop()
         session?.addon.cancelDownload()
+        session?.stemAddon.cancelDownload()
         preview?.shutdown()
         Task { @MainActor in
             let deadline = ContinuousClock.now.advanced(by: .seconds(30))

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 @main struct StudioCheck {
     @MainActor static func main() async throws {
         let fm=FileManager.default
@@ -6,6 +7,10 @@ import Foundation
         let dir=root.appending(path:".build/studio-test-"+UUID().uuidString)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
         defer { try? fm.removeItem(at:dir) }
+        // Startup model verification runs asynchronously.  Let the shared
+        // verifier cache settle before the setup-lock assertions below.
+        let startupStem=StemAddon()
+        await startupStem.waitForVerification()
         let album=dir.appending(path:"曲のフォルダ")
         let fixture=root.appending(path:".build/fixtures/1.wav")
         try fm.createDirectory(at:album,withIntermediateDirectories:true)
@@ -24,6 +29,13 @@ import Foundation
         defaults.set("invalid",forKey:"exportMatchSelection")
         defaults.set("invalid",forKey:"exportApollo")
         defaults.set("invalid",forKey:"exportIntraTrackLevel")
+        defaults.set("invalid",forKey:"exportSideClarity")
+        defaults.set("invalid",forKey:"exportUpperSide")
+        defaults.set("invalid",forKey:"exportPreserveAir")
+        defaults.set("invalid",forKey:"exportPresence")
+        defaults.set("invalid",forKey:"exportBody")
+        defaults.set("invalid",forKey:"exportLocalizedApollo")
+        defaults.set("invalid",forKey:"exportStemRepair")
         let session=ExportSession(root:root,defaults:defaults)
         precondition(session.isDefault)
         precondition(session.masteringMode == .standard)
@@ -31,6 +43,9 @@ import Foundation
         precondition(session.deHarshStrength == .gentle && !session.apollo)
         precondition(session.target == -14 && session.highpass && session.matchSelection && session.format == "alac")
         precondition(!session.intraTrackLevel)
+        precondition(!session.sideClarity)
+        precondition(!session.upperSide && !session.preserveAir && !session.presence
+            && !session.body && !session.localizedApollo && !session.stemRepair)
         let boolDefaultsName="StudioBool-"+UUID().uuidString
         let boolDefaults=UserDefaults(suiteName:boolDefaultsName)!
         defer { boolDefaults.removePersistentDomain(forName:boolDefaultsName) }
@@ -42,6 +57,14 @@ import Foundation
         precondition(ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
         boolDefaults.set(false,forKey:"exportIntraTrackLevel")
         precondition(!ExportSession(root:root,defaults:boolDefaults).intraTrackLevel)
+        boolDefaults.set(1,forKey:"exportSideClarity")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).sideClarity)
+        boolDefaults.set(0,forKey:"exportSideClarity")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).sideClarity)
+        boolDefaults.set(true,forKey:"exportSideClarity")
+        precondition(ExportSession(root:root,defaults:boolDefaults).sideClarity)
+        boolDefaults.set(false,forKey:"exportSideClarity")
+        precondition(!ExportSession(root:root,defaults:boolDefaults).sideClarity)
         session.intraTrackLevel = true
         precondition(!session.isDefault && ExportSession(root:root,defaults:defaults).intraTrackLevel)
         precondition(session.appliedSettingChips.contains("曲内音量補正"))
@@ -281,6 +304,113 @@ import Foundation
             && !legacyReopened.intraTrackLevel && legacyReopened.format == "alac")
         print("PASS legacy OFF and valid old values survive, invalid values use v6 defaults")
 
+        let sideDefaultsName="StudioSide-"+UUID().uuidString
+        let sideDefaults=UserDefaults(suiteName:sideDefaultsName)!
+        defer { sideDefaults.removePersistentDomain(forName:sideDefaultsName) }
+        sideDefaults.set("invalid",forKey:"exportSideClarity")
+        precondition(!ExportSession(root:root,defaults:sideDefaults).sideClarity)
+        sideDefaults.set(1,forKey:"exportSideClarity")
+        precondition(!ExportSession(root:root,defaults:sideDefaults).sideClarity)
+        let sideSession=ExportSession(root:root,defaults:sideDefaults)
+        precondition(!sideSession.sideClarity)
+        sideSession.sideClarity = true
+        precondition(sideSession.sideClarity && !sideSession.isDefault)
+        precondition(ExportSession(root:root,defaults:sideDefaults).sideClarity)
+        precondition(sideSession.masteringMode == .standard && sideSession.activeRestoreOptions.isEmpty)
+        precondition(!sideSession.appliedSettingChips.contains("左右の滲み抑制"))
+        sideSession.masteringMode = .restore
+        precondition(sideSession.activeRestoreOptions == ["sideClarity": true])
+        precondition(sideSession.activeRestoreOptionCount == 1)
+        precondition(sideSession.appliedSettingChips.contains("左右の滲み抑制"))
+        sideSession.message="前回の結果"
+        sideSession.result=dir
+        sideSession.progress=0.4
+        sideSession.sideClarity=false
+        precondition(sideSession.message.isEmpty && sideSession.result == nil && sideSession.progress == 0)
+        precondition(sideSession.activeRestoreOptionCount == 0)
+        sideSession.sideClarity=true
+        sideSession.masteringMode = .standard
+        precondition(sideSession.sideClarity && sideSession.activeRestoreOptions.isEmpty)
+        precondition(!sideSession.appliedSettingChips.contains("左右の滲み抑制"))
+        sideSession.masteringMode = .restore
+        precondition(sideSession.activeRestoreOptions == ["sideClarity": true])
+        sideSession.restoreDefaults()
+        precondition(sideSession.isDefault && !sideSession.sideClarity && sideSession.masteringMode == .standard)
+        precondition(!ExportSession(root:root,defaults:sideDefaults).sideClarity)
+        let appliedEvent=JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"off",
+            restoreOptions:RestoreOptionsEvent(sideClarity:RestoreOptionEvent(
+                requested:true, applied:true, status:"applied", reason:"applied", reasonText:"適用"
+            ))
+        )
+        let appliedOutcome=TrackOutcome(event:appliedEvent,fallbackMode:.restore)
+        precondition(appliedOutcome.sideClarityRequested && appliedOutcome.sideClarityApplied)
+        precondition(appliedOutcome.statusLine.contains("全区間見送り")
+            && appliedOutcome.statusLine.contains("左右の滲みを抑制"))
+        let skippedEvent=JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"off",
+            restoreOptions:RestoreOptionsEvent(sideClarity:RestoreOptionEvent(
+                requested:true, applied:false, status:"no-multiband-block", reason:"no-multiband-block",
+                reasonText:"複数帯域条件に該当する4秒区間なし"
+            ))
+        )
+        let skippedOutcome=TrackOutcome(event:skippedEvent,fallbackMode:.restore)
+        precondition(skippedOutcome.statusLine.contains("左右の滲み見送り"))
+        precondition(skippedOutcome.restoreOptionDetail == "複数帯域条件に該当する4秒区間なし")
+        let fallbackEvent=JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"fallback", fallbackReason:"軽減処理を適用できませんでした",
+            restoreOptions:RestoreOptionsEvent(sideClarity:RestoreOptionEvent(
+                requested:true, applied:false, status:"restore-fallback", reason:"restore-fallback",
+                reasonText:"標準処理へ復帰したため休止"
+            ))
+        )
+        let fallbackOutcome=TrackOutcome(event:fallbackEvent,fallbackMode:.restore)
+        precondition(fallbackOutcome.statusLine.contains("左右の滲み休止"))
+        let localizedEvent=JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"off",
+            apolloRequested:true, apolloApplied:false, apolloInferenceExecuted:true,
+            restoreOptions:RestoreOptionsEvent(localizedApollo:RestoreOptionEvent(
+                requested:true, applied:false, status:"no-deficit-improvement",
+                reason:"no-deficit-improvement",
+                reasonText:"Apolloで解析しましたが、補正が必要な高域の落ち込みは見つかりませんでした",
+                changedSeconds:0, inferenceExecuted:true, candidateSeconds:7.4, mixedSeconds:0
+            ))
+        )
+        let localizedOutcome=TrackOutcome(event:localizedEvent,fallbackMode:.restore)
+        precondition(localizedOutcome.requestedOptionCount == 1
+            && localizedOutcome.appliedOptionCount == 0
+            && localizedOutcome.apolloInferenceExecuted && !localizedOutcome.apolloApplied)
+        precondition(localizedOutcome.apolloText == "Apollo限定: 見送り")
+        precondition(localizedOutcome.optionState(
+            for:"localizedApollo",
+            event:localizedOutcome.restoreOptions!.localizedApollo!) == .skipped)
+        let stemReverted=TrackOutcome(event:JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"off",
+            restoreOptions:RestoreOptionsEvent(stemRepair:RestoreOptionEvent(
+                requested:true, applied:false, reason:"runtime-failed",
+                reasonText:"分離ランタイムが失敗したため2mixへ復帰"
+            ))
+        ), fallbackMode:.restore)
+        precondition(stemReverted.optionState(
+            for:"stemRepair",
+            event:stemReverted.restoreOptions!.stemRepair!) == .reverted)
+        let failedTrackOutcome=TrackOutcome(event:JobEvent(
+            kind:"failed", message:"保存できません", masteringMode:"restore", restoreStatus:"failed",
+            restoreOptions:RestoreOptionsEvent(body:RestoreOptionEvent(
+                requested:true, applied:true, reason:"applied", reasonText:"適用"
+            ))
+        ), fallbackMode:.restore, failed:true)
+        precondition(failedTrackOutcome.optionState(
+            for:"body",
+            event:failedTrackOutcome.restoreOptions!.body!) == .notEvaluated)
+        let oldOutcome=TrackOutcome(event:JobEvent(
+            kind:"saved", masteringMode:"restore", restoreStatus:"off"
+        ), fallbackMode:.restore)
+        precondition(oldOutcome.requestedOptionCount == nil
+            && oldOutcome.appliedOptionCount == 0
+            && !oldOutcome.hasRestoreOptionRecord)
+        print("PASS sideClarity persists as Boolean, is dormant in standard, resets results, and status labels distinguish apply/skip/fallback")
+
         let deterministicOutA=dir.appending(path:"deterministic-a")
         let deterministicOutB=dir.appending(path:"deterministic-b")
         try fm.createDirectory(at:deterministicOutA,withIntermediateDirectories:true)
@@ -338,6 +468,57 @@ import Foundation
         }
         session.intraTrackLevel = false
         print("PASS intra-track setting produces the folder suffix and per-track export record")
+
+        let sideExportDefaultsName="StudioSideExport-"+UUID().uuidString
+        let sideExportDefaults=UserDefaults(suiteName:sideExportDefaultsName)!
+        defer { sideExportDefaults.removePersistentDomain(forName:sideExportDefaultsName) }
+        let sideOut=dir.appending(path:"side-export")
+        try fm.createDirectory(at:sideOut,withIntermediateDirectories:true)
+        let sideExport=ExportSession(root:root,defaults:sideExportDefaults)
+        sideExport.destination=sideOut
+        sideExport.load([fixture])
+        while sideExport.scanning { try await Task.sleep(for: .milliseconds(50)) }
+        sideExport.selected=Set(sideExport.files)
+        sideExport.masteringMode = .restore
+        sideExport.sideClarity = true
+        sideExport.setting = .natural
+        sideExport.deHarsh = .off
+        sideExport.target = -14
+        sideExport.highpass = true
+        sideExport.format = "wav"
+        sideExport.matchSelection = false
+        sideExport.intraTrackLevel = false
+        sideExport.start()
+        while sideExport.busy { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(sideExport.written.count == 1 && sideExport.failures.isEmpty && sideExport.result != nil)
+        precondition(sideExport.result!.lastPathComponent.contains("左右の滲み抑制"))
+        guard let sideOutcome=sideExport.outcomes.values.first else { preconditionFailure("side outcome missing") }
+        precondition(sideOutcome.sideClarityRequested && !sideOutcome.sideClarityApplied)
+        precondition(sideOutcome.statusLine.contains("左右の滲み"))
+        precondition(sideExport.message.contains("滲み"))
+        let sideManifest=try JSONSerialization.jsonObject(
+            with:Data(contentsOf:sideExport.result!.appending(path:"export.json"))
+        ) as? [String:Any]
+        let manifestOptions=sideManifest?["restoreOptions"] as? [String:Any]
+        precondition(manifestOptions?["sideClarity"] as? Bool == true)
+        let manifestSide=((sideManifest?["tracks"] as? [[String:Any]])?.first?["restoreOptions"] as? [String:Any])?["sideClarity"] as? [String:Any]
+        precondition(manifestSide?["requested"] as? Bool == true && manifestSide?["applied"] as? Bool == false)
+        precondition((manifestSide?["reason"] as? String)?.isEmpty == false)
+        let onAudio=try Data(contentsOf:sideExport.written.values.first!)
+        sideExport.sideClarity = false
+        sideExport.start()
+        while sideExport.busy { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(sideExport.written.count == 1 && sideExport.failures.isEmpty && sideExport.result != nil)
+        let offOutcome=sideExport.outcomes.values.first
+        precondition(offOutcome?.sideClarityRequested == false)
+        let offManifest=try JSONSerialization.jsonObject(
+            with:Data(contentsOf:sideExport.result!.appending(path:"export.json"))
+        ) as? [String:Any]
+        precondition(offManifest?["restoreOptions"] == nil)
+        let offAudio=try Data(contentsOf:sideExport.written.values.first!)
+        let sidePCMDelta=maxPCMDelta(onAudio,offAudio)
+        precondition(sidePCMDelta == 0, "skipped sideClarity PCM differs from OFF: \(String(describing:sidePCMDelta))")
+        print("PASS sideClarity export wiring, folder suffix, manifest record, and skipped-OFF PCM compatibility")
 
         let outcomeDefaultsName="StudioOutcome-"+UUID().uuidString
         let outcomeDefaults=UserDefaults(suiteName:outcomeDefaultsName)!
@@ -488,6 +669,180 @@ import Foundation
         guardSession.deleteApolloAddon()
         precondition(guardSession.message.contains("Apollo") && fm.fileExists(atPath:keep.path))
         print("PASS mixed exported works are detected and block add-on deletion")
+
+        let optionRoot=dir.appending(path:"option-addons")
+        let optionApolloFolder=optionRoot.appending(path:"Addons/Apollo")
+        let optionStemFolder=optionRoot.appending(path:"Addons/Stems")
+        try fm.createDirectory(at:optionApolloFolder,withIntermediateDirectories:true)
+        try fm.createDirectory(at:optionStemFolder,withIntermediateDirectories:true)
+        let apolloPayload=Data(repeating:3,count:4096)
+        try apolloPayload.write(to:optionApolloFolder.appending(path:"apollo-orig.gguf"))
+        let apolloSpec=ApolloAddonSpec(downloadURL:URL(string:"https://example.invalid/apollo.gguf")!,
+            byteCount:Int64(apolloPayload.count),sha256:String(repeating:"0",count:64))
+        let stemPayload=Data(repeating:9,count:4096)
+        let stemDigest=SHA256.hash(data:stemPayload).map { String(format:"%02x",$0) }.joined()
+        try stemPayload.write(to:optionStemFolder.appending(path:"bs-roformer-ep368-q8_0.gguf"))
+        let stemSpec=StemAddonSpec(downloadURL:URL(string:"https://example.invalid/stem.gguf")!,
+            byteCount:Int64(stemPayload.count),sha256:stemDigest)
+        let optionAddon=ApolloAddon(root:optionRoot,spec:apolloSpec)
+        setenv("CHIKA_TEST_STEM_VERIFY_DELAY_MS","250",1)
+        let optionStem=StemAddon(root:optionRoot,spec:stemSpec)
+        precondition(optionStem.isVerifying, "startup verification must be asynchronous")
+        let pendingDefaultsName="StudioPendingStem-"+UUID().uuidString
+        let pendingDefaults=UserDefaults(suiteName:pendingDefaultsName)!
+        defer { pendingDefaults.removePersistentDomain(forName:pendingDefaultsName) }
+        pendingDefaults.set(true,forKey:"exportStemRepair")
+        let pendingSession=ExportSession(root:root,defaults:pendingDefaults,
+            addon:optionAddon,stemAddon:optionStem)
+        pendingSession.masteringMode = .restore
+        precondition(pendingSession.stemRepair
+            && pendingDefaults.object(forKey:"exportStemRepair") as? Bool == true,
+            "verification must not erase the saved ON preference")
+        precondition(pendingSession.locked
+            && !pendingSession.activeRestoreOptions.keys.contains("stemRepair"),
+            "the option stays held while verification runs")
+        let lockedDestination=pendingSession.destination
+        pendingSession.restoreDefaults()
+        precondition(pendingSession.masteringMode == .restore,
+            "reset must be blocked while add-on verification runs")
+        pendingSession.load([fixture])
+        precondition(pendingSession.files.isEmpty,
+            "input selection must be blocked while add-on verification runs")
+        pendingSession.measureReference(fixture)
+        if case .none = pendingSession.reference {} else {
+            preconditionFailure("reference measurement must be blocked while verification runs")
+        }
+        pendingSession.clearReference()
+        precondition(pendingSession.destination == lockedDestination)
+        pendingSession.files=[fixture]
+        pendingSession.selected=[]
+        pendingSession.toggleSelection(fixture)
+        precondition(pendingSession.selected.isEmpty,
+            "queue selection must be blocked while verification runs")
+        await optionStem.waitForVerification()
+        unsetenv("CHIKA_TEST_STEM_VERIFY_DELAY_MS")
+        precondition(!pendingSession.locked
+            && pendingSession.activeRestoreOptions.keys.contains("stemRepair")
+            && optionAddon.isInstalled && optionStem.isInstalled)
+        pendingSession.toggleSelection(fixture)
+        precondition(pendingSession.selected.contains(fixture),
+            "queue selection resumes after verification completes")
+        pendingSession.load([fixture])
+        while pendingSession.scanning { try await Task.sleep(for:.milliseconds(50)) }
+        precondition(pendingSession.files.count == 1,
+            "input selection resumes after verification completes")
+        pendingSession.target = ExportSession.cdTarget
+        pendingSession.measureReference(fixture)
+        try await waitForReference(pendingSession)
+        precondition(pendingSession.reference.target != nil,
+            "reference measurement resumes after verification completes")
+        pendingSession.clearReference()
+        pendingSession.restoreDefaults()
+        precondition(pendingSession.masteringMode == .standard && pendingSession.isDefault,
+            "reset resumes after verification completes")
+        let optionDefaultsName="StudioAllOptions-"+UUID().uuidString
+        let optionDefaults=UserDefaults(suiteName:optionDefaultsName)!
+        defer { optionDefaults.removePersistentDomain(forName:optionDefaultsName) }
+        let optionSession=ExportSession(root:root,defaults:optionDefaults,addon:optionAddon,stemAddon:optionStem)
+        precondition(optionSession.activeRestoreOptions.isEmpty)
+        optionSession.sideClarity=true
+        optionSession.upperSide=true
+        optionSession.preserveAir=true
+        optionSession.presence=true
+        optionSession.body=true
+        optionSession.localizedApollo=true
+        optionSession.stemRepair=true
+        optionSession.apollo=true
+        optionSession.masteringMode = .restore
+        precondition(optionSession.activeRestoreOptionCount==7)
+        precondition(Set(optionSession.activeRestoreOptions.keys)==[
+            "sideClarity","upperSide","preserveAir","presence","body","localizedApollo","stemRepair"])
+        for chip in ["左右の滲み抑制","超高域の広がり","高域の抜け","中高域の濁り抑制",
+                     "中低域の厚み","Apollo限定","2ステム補正"] {
+            precondition(optionSession.appliedSettingChips.contains(chip),chip)
+        }
+        let reopenedOptions=ExportSession(root:root,defaults:optionDefaults,
+            addon:ApolloAddon(root:optionRoot,spec:apolloSpec),
+            stemAddon:StemAddon(root:optionRoot,spec:stemSpec))
+        precondition(reopenedOptions.masteringMode == .restore
+            && reopenedOptions.upperSide && reopenedOptions.preserveAir
+            && reopenedOptions.presence && reopenedOptions.body
+            && reopenedOptions.localizedApollo && reopenedOptions.stemRepair
+            && reopenedOptions.apollo && reopenedOptions.activeRestoreOptionCount==7)
+        optionSession.masteringMode = .standard
+        precondition(optionSession.activeRestoreOptions.isEmpty)
+        precondition(!optionSession.appliedSettingChips.contains("2ステム補正"))
+        optionSession.masteringMode = .restore
+        precondition(optionSession.activeRestoreOptionCount==7)
+        optionSession.deHarsh = .off
+        precondition(optionSession.preserveAir && !optionSession.activeRestoreOptions.keys.contains("preserveAir")
+            && optionSession.activeRestoreOptionCount==6
+            && !optionSession.appliedSettingChips.contains("高域の抜け"))
+        optionSession.deHarsh = .gentle
+        precondition(optionSession.activeRestoreOptionCount==7)
+        optionSession.apollo = false
+        precondition(optionSession.localizedApollo
+            && !optionSession.activeRestoreOptions.keys.contains("localizedApollo")
+            && optionSession.activeRestoreOptionCount==6)
+        optionSession.apollo = true
+        precondition(optionSession.activeRestoreOptionCount==7)
+        optionSession.busy=true
+        precondition(optionSession.locked && optionSession.controlsLocked)
+        optionSession.deleteApolloAddon()
+        optionSession.deleteStemAddon()
+        precondition(ApolloAddon(root:optionRoot,spec:apolloSpec).isInstalled
+            && StemAddon(root:optionRoot,spec:stemSpec).isInstalled
+            && optionSession.localizedApollo && optionSession.stemRepair)
+        optionSession.busy=false
+        optionSession.deleteApolloAddon()
+        precondition(!optionAddon.isInstalled && !optionSession.apollo && !optionSession.localizedApollo)
+        precondition(StemAddon(root:optionRoot,spec:stemSpec).isInstalled)
+        optionSession.deleteStemAddon()
+        precondition(!optionStem.isInstalled && !optionSession.stemRepair)
+        optionSession.restoreDefaults()
+        precondition(optionSession.isDefault && optionSession.activeRestoreOptions.isEmpty)
+        precondition(!optionSession.sideClarity && !optionSession.upperSide && !optionSession.preserveAir
+            && !optionSession.presence && !optionSession.body && !optionSession.localizedApollo
+            && !optionSession.stemRepair)
+        // A failed verification must not leave the saved ON value active.
+        let failedRoot=dir.appending(path:"failed-options")
+        let failedFile=failedRoot.appending(path:"Addons/Stems/bs-roformer-ep368-q8_0.gguf")
+        try fm.createDirectory(at:failedFile.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data(repeating:7,count:stemPayload.count).write(to:failedFile)
+        let failedDefaultsName="StudioFailedStem-"+UUID().uuidString
+        let failedDefaults=UserDefaults(suiteName:failedDefaultsName)!
+        defer { failedDefaults.removePersistentDomain(forName:failedDefaultsName) }
+        failedDefaults.set(true,forKey:"exportStemRepair")
+        setenv("CHIKA_TEST_STEM_VERIFY_DELAY_MS","250",1)
+        let failedStem=StemAddon(root:failedRoot,spec:stemSpec)
+        let failedSession=ExportSession(root:root,defaults:failedDefaults,
+            addon:ApolloAddon(root:failedRoot,spec:apolloSpec),stemAddon:failedStem)
+        precondition(failedStem.isVerifying && failedSession.stemRepair)
+        await failedStem.waitForVerification()
+        unsetenv("CHIKA_TEST_STEM_VERIFY_DELAY_MS")
+        guard case .failed = failedStem.phase else {
+            preconditionFailure("bad digest should fail verification: \(failedStem.phase)")
+        }
+        failedSession.reconcileStemVerification()
+        precondition(!failedSession.stemRepair
+            && failedDefaults.object(forKey:"exportStemRepair") as? Bool == false,
+            "a failed verification clears the held option")
+
+        let emptyRoot=dir.appending(path:"empty-options")
+        let missingDefaultsName="StudioMissingAddons-"+UUID().uuidString
+        let missingDefaults=UserDefaults(suiteName:missingDefaultsName)!
+        defer { missingDefaults.removePersistentDomain(forName:missingDefaultsName) }
+        missingDefaults.set(true,forKey:"exportLocalizedApollo")
+        missingDefaults.set(true,forKey:"exportStemRepair")
+        let missingSession=ExportSession(root:root,defaults:missingDefaults,
+            addon:ApolloAddon(root:emptyRoot,spec:apolloSpec),
+            stemAddon:StemAddon(root:emptyRoot,spec:stemSpec))
+        precondition(!missingSession.localizedApollo && !missingSession.stemRepair)
+        precondition(!missingSession.activeRestoreOptions.keys.contains("localizedApollo")
+            && !missingSession.activeRestoreOptions.keys.contains("stemRepair"))
+        precondition(missingDefaults.object(forKey:"exportLocalizedApollo") as? Bool == false)
+        precondition(missingDefaults.object(forKey:"exportStemRepair") as? Bool == false)
+        print("PASS all seven stored options, dependency gating, chips, reset, missing add-ons and delete locks")
     }
     @MainActor static func waitForReference(_ session: ExportSession) async throws {
         let deadline=ContinuousClock.now.advanced(by:.seconds(15))

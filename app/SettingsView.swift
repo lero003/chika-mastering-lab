@@ -9,16 +9,22 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmInstall = false
     @State private var confirmDelete = false
+    @State private var confirmStemInstall = false
+    @State private var confirmStemDelete = false
     @State private var showAppData = false
 
     private let modelPageURL = URL(string:"https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/6cfb9fb92f11caa4c99665eff95f9ed44daad818/Apollo-GGUF")!
     private let licenseURL = URL(string:"https://creativecommons.org/licenses/by-sa/4.0/")!
+    private let stemModelPageURL = URL(string:"https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/b0cc520b36ebcf0434a97184224a670677379895/BS-RoFormer-ep368-GGUF")!
+    private let stemLicenseURL = URL(string:"https://www.apache.org/licenses/LICENSE-2.0")!
 
     private var resetLocked: Bool {
         session.controlsLocked || session.isDefault
     }
     private var installLocked: Bool {
-        session.busy || session.scanning || session.measuring || session.addon.isDownloading
+        session.busy || session.scanning || session.measuring
+            || session.addon.isDownloading || session.stemAddon.isDownloading
+            || session.stemAddon.isVerifying
     }
 
     var body: some View {
@@ -26,7 +32,7 @@ struct SettingsView: View {
             HStack(alignment:.center, spacing:12) {
                 VStack(alignment:.leading, spacing:3) {
                     Text("設定").font(.system(size:24, weight:.bold)).foregroundStyle(ChikaTheme.text)
-                    Text("マスタリングの初期値、Apollo アドオン、アプリデータを管理します。")
+                    Text("マスタリングの初期値、追加アドオン、アプリデータを管理します。")
                         .font(.caption).foregroundStyle(ChikaTheme.secondary)
                 }
                 Spacer()
@@ -46,6 +52,7 @@ struct SettingsView: View {
                 VStack(alignment:.leading, spacing:14) {
                     defaultsCard
                     apolloCard
+                    stemCard
                     dataCard
                 }
                 .padding(22)
@@ -76,7 +83,30 @@ struct SettingsView: View {
             }
             Button("キャンセル", role:.cancel) {}
         } message: {
-            Text("ダウンロード済みの Apollo モデル（約 63 MB）を削除し、AI 帯域復元を OFF に戻します。あとで再ダウンロードできます。")
+            Text("ダウンロード済みの Apollo モデル（約 63 MB）を削除し、AI 帯域復元と「Apolloを欠けた高域に限定」を OFF に戻します。あとで再ダウンロードできます。")
+        }
+        .confirmationDialog(
+            "BS-RoFormer モデルを導入しますか？",
+            isPresented:$confirmStemInstall,
+            titleVisibility:.visible
+        ) {
+            Button("Hugging Face から導入を開始") { session.startStemDownload() }
+            Button("キャンセル", role:.cancel) {}
+        } message: {
+            Text("取得元: Hugging Face（audio-cpp/audio.cpp-gguf の固定リビジョン b0cc520）\nモデル: BS-RoFormer ep368 Q8_0（172,533,760 バイト、約 165 MB）\n\nダウンロード後にサイズと SHA-256 を確認して保存します。通信はこの操作をしたときだけ行い、音声は端末外へ送りません。モデルカードは Apache-2.0（チェックポイントの出所は未記載）と表記しています。")
+        }
+        .confirmationDialog(
+            "BS-RoFormer アドオンを削除しますか？",
+            isPresented:$confirmStemDelete,
+            titleVisibility:.visible
+        ) {
+            Button("削除", role:.destructive) {
+                guard !queue.busy else { return }
+                session.deleteStemAddon(queueBusy:queue.busy)
+            }
+            Button("キャンセル", role:.cancel) {}
+        } message: {
+            Text("ダウンロード済みの BS-RoFormer モデル（約 165 MB）を削除し、「歌と伴奏を分けて補正」を OFF に戻します。あとで再ダウンロードできます。")
         }
         .sheet(isPresented:$showAppData) {
             AppDataManagerView(player:player, session:session, queue:queue, preview:preview)
@@ -98,7 +128,7 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(ChikaTheme.secondary)
                         .fixedSize(horizontal:false, vertical:true)
-                    Text("選曲・曲順・保存先・導入済みの Apollo モデルは維持します。")
+                    Text("選曲・曲順・保存先・導入済みの追加モデルは維持します。")
                         .font(.system(size:10.5))
                         .foregroundStyle(ChikaTheme.tertiary)
                         .fixedSize(horizontal:false, vertical:true)
@@ -152,6 +182,162 @@ struct SettingsView: View {
                 .overlay(RoundedRectangle(cornerRadius:9).stroke(ChikaTheme.border.opacity(0.8), lineWidth:1))
 
                 apolloPhaseContent
+            }
+        }
+    }
+
+    private var stemCard: some View {
+        ChikaCard(padding:16, highlighted:session.stemAddon.isInstalled) {
+            VStack(alignment:.leading, spacing:12) {
+                HStack(alignment:.center, spacing:9) {
+                    Image(systemName:"music.note.list")
+                        .font(.system(size:16, weight:.semibold))
+                        .foregroundStyle(ChikaTheme.mint)
+                    Text("2ステム分離（BS-RoFormer）")
+                        .font(.system(size:15, weight:.semibold))
+                        .foregroundStyle(ChikaTheme.text)
+                    Spacer()
+                    stemStatusPill
+                }
+
+                Text("歌と伴奏の重なりが疑われる曲だけをローカルで2ステムに分け、伴奏側だけを補正します。モデルはアプリに同梱せず、導入を押したときだけ取得します。音声やステムは端末外へ送りません。")
+                    .font(.caption)
+                    .foregroundStyle(ChikaTheme.secondary)
+                    .fixedSize(horizontal:false, vertical:true)
+
+                VStack(alignment:.leading, spacing:5) {
+                    specRow(label:"モデル", value:"BS-RoFormer ep368 Q8_0（172,533,760 バイト・約165 MB）")
+                    specRow(label:"入力", value:"44.1 kHz ステレオ WAV（モデルは2stem・vocals / instrumental）")
+                    specRow(label:"固定リビジョン", value:"audio.cpp-gguf @ b0cc520b36ebcf0434a97184224a670677379895")
+                    HStack(alignment:.firstTextBaseline, spacing:6) {
+                        Text("取得元").font(.system(size:11)).foregroundStyle(ChikaTheme.tertiary).frame(width:78, alignment:.leading)
+                        Link("Hugging Face ・ BS-RoFormer-ep368-GGUF", destination:stemModelPageURL)
+                            .font(.system(size:11.5, weight:.medium))
+                            .foregroundStyle(ChikaTheme.mint)
+                            .lineLimit(1)
+                        Link("ライセンス", destination:stemLicenseURL)
+                            .font(.system(size:10.5))
+                            .foregroundStyle(ChikaTheme.secondary)
+                    }
+                    specRow(label:"SHA-256", value:StemAddonSpec.bsRoformer.sha256)
+                    Text("モデルカードの表記は Apache-2.0 ですが、チェックポイントの出所は未記載です。利用・再配布時は原配布元の条件も確認してください。")
+                        .font(.system(size:10.5))
+                        .foregroundStyle(ChikaTheme.tertiary)
+                        .fixedSize(horizontal:false, vertical:true)
+                }
+                .padding(11)
+                .frame(maxWidth:.infinity, alignment:.leading)
+                .background(Color(hex:0x0D151F), in:.rect(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).stroke(ChikaTheme.border.opacity(0.8), lineWidth:1))
+
+                stemPhaseContent
+            }
+        }
+    }
+
+    @ViewBuilder private var stemStatusPill: some View {
+        switch session.stemAddon.phase {
+        case .installed:
+            statusPill("導入済み", tone:ChikaTheme.mint)
+        case .verifying:
+            statusPill("検証中", tone:ChikaTheme.mint)
+        case .downloading:
+            statusPill("ダウンロード中", tone:ChikaTheme.mint)
+        case .failed:
+            statusPill("モデルを検証できません", tone:ChikaTheme.warning)
+        case .missing:
+            statusPill("未導入", tone:ChikaTheme.secondary)
+        }
+    }
+
+    @ViewBuilder private var stemPhaseContent: some View {
+        switch session.stemAddon.phase {
+        case .verifying:
+            HStack(spacing:9) {
+                ProgressView().controlSize(.small)
+                Text("モデルのSHA-256を検証中です。完了するまで有効化を保留します。")
+                    .font(.caption)
+                    .foregroundStyle(ChikaTheme.secondary)
+                    .fixedSize(horizontal:false, vertical:true)
+                Spacer(minLength:0)
+            }
+        case .missing:
+            HStack(alignment:.center, spacing:10) {
+                Text("分離モデルはまだ入っていません。容量と取得元を確認してから導入できます。")
+                    .font(.caption)
+                    .foregroundStyle(ChikaTheme.secondary)
+                    .fixedSize(horizontal:false, vertical:true)
+                Spacer(minLength:8)
+                SettingsButton(title:"モデルを導入…", icon:"arrow.down.circle.fill", prominent:true) {
+                    confirmStemInstall = true
+                }
+                .disabled(installLocked)
+                .opacity(installLocked ? 0.45 : 1)
+            }
+        case .failed(let message):
+            VStack(alignment:.leading, spacing:9) {
+                ChikaNotice(text:"モデルを検証できません: \(message)", tone:ChikaTheme.warning)
+                HStack {
+                    Spacer()
+                    SettingsButton(title:"もう一度導入…", icon:"arrow.down.circle.fill", prominent:true) {
+                        confirmStemInstall = true
+                    }
+                    .disabled(installLocked)
+                    .opacity(installLocked ? 0.45 : 1)
+                }
+            }
+        case .downloading(let progress):
+            VStack(alignment:.leading, spacing:9) {
+                HStack(spacing:9) {
+                    ProgressView(value:progress)
+                        .tint(ChikaTheme.mint)
+                    Text(progress, format:.percent.precision(.fractionLength(0)))
+                        .font(.system(size:12, weight:.semibold))
+                        .foregroundStyle(ChikaTheme.mint)
+                        .monospacedDigit()
+                        .frame(width:42, alignment:.trailing)
+                }
+                HStack(spacing:10) {
+                    Text("Hugging Face からダウンロード中… 約165 MB")
+                        .font(.caption)
+                        .foregroundStyle(ChikaTheme.secondary)
+                    Spacer()
+                    SettingsButton(title:"ダウンロードを中止", icon:"stop.fill", prominent:false, tone:ChikaTheme.warning) {
+                        session.stemAddon.cancelDownload()
+                    }
+                }
+            }
+        case .installed(let bytes):
+            VStack(alignment:.leading, spacing:10) {
+                Divider().overlay(ChikaTheme.border.opacity(0.75))
+                HStack(spacing:10) {
+                    Text("2ステム補正は「02 音質 → 追加オプション」でONにできます。")
+                        .font(.system(size:12, weight:.medium))
+                        .foregroundStyle(ChikaTheme.secondary)
+                        .fixedSize(horizontal:false, vertical:true)
+                    Spacer()
+                    Text("\(ByteCountFormatter.string(fromByteCount:bytes, countStyle:.file)) を保存済み")
+                        .font(.system(size:11))
+                        .foregroundStyle(ChikaTheme.secondary)
+                }
+                HStack(spacing:8) {
+                    Text("取り込み中・書き出し中・アドオン削除中は削除できません。")
+                        .font(.system(size:10.5))
+                        .foregroundStyle(ChikaTheme.tertiary)
+                    Spacer()
+                    SettingsButton(title:"Finder に表示", icon:"folder", prominent:false) {
+                        NSWorkspace.shared.activateFileViewerSelecting([session.stemAddon.modelURL])
+                    }
+                    SettingsButton(title:"削除…", icon:"trash", prominent:false, tone:ChikaTheme.warning) {
+                        confirmStemDelete = true
+                    }
+                    .disabled(session.busy || session.addon.isDownloading
+                              || session.stemAddon.isDownloading || session.stemAddon.isVerifying
+                              || queue.busy)
+                    .opacity(session.busy || session.addon.isDownloading
+                             || session.stemAddon.isDownloading || session.stemAddon.isVerifying
+                             || queue.busy ? 0.45 : 1)
+                }
             }
         }
     }
@@ -252,7 +438,8 @@ struct SettingsView: View {
                         Toggle("AI 帯域復元を有効にする", isOn:$session.apollo)
                             .labelsHidden()
                             .toggleStyle(ChikaSwitchToggleStyle())
-                            .disabled(session.busy)
+                            .disabled(session.busy || session.stemAddon.isDownloading
+                                      || session.stemAddon.isVerifying)
                             .accessibilityLabel("AI 帯域復元を有効にする")
                             .accessibilityValue(session.apollo ? "ON" : "OFF")
                     }
@@ -272,8 +459,12 @@ struct SettingsView: View {
                     SettingsButton(title:"削除…", icon:"trash", prominent:false, tone:ChikaTheme.warning) {
                         confirmDelete = true
                     }
-                    .disabled(session.busy || session.addon.isDownloading || queue.busy)
-                    .opacity(session.busy || session.addon.isDownloading || queue.busy ? 0.45 : 1)
+                    .disabled(session.busy || session.addon.isDownloading
+                              || session.stemAddon.isDownloading || session.stemAddon.isVerifying
+                              || queue.busy)
+                    .opacity(session.busy || session.addon.isDownloading
+                             || session.stemAddon.isDownloading || session.stemAddon.isVerifying
+                             || queue.busy ? 0.45 : 1)
                 }
             }
         }
@@ -290,7 +481,7 @@ struct SettingsView: View {
                             .font(.system(size:14, weight:.semibold))
                             .foregroundStyle(ChikaTheme.text)
                     }
-                    Text("試聴ライブラリや Apollo アドオンの容量を確認し、Finder に表示・削除できます。")
+                    Text("試聴ライブラリや追加アドオンの容量を確認し、Finder に表示・削除できます。")
                         .font(.caption)
                         .foregroundStyle(ChikaTheme.secondary)
                         .fixedSize(horizontal:false, vertical:true)

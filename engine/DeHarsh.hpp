@@ -285,10 +285,21 @@ public:
     }
 };
 
-inline Audio deHarsh(const Audio& x, int preset) {
+inline Audio deHarsh(const Audio& x, int preset, float cutoffOverrideHz = 0.f) {
     if (preset <= 0) return x;
     const int mode = min(preset, deHarshModeCount - 1);
-    DeHarshFilter filter(deHarshSettings[mode]);
+    if (!(cutoffOverrideHz > 0.f)) {
+        // Keep the original instantiation path untouched for the OFF case so
+        // the established 弱/中/強/極 outputs retain their exact rounding.
+        DeHarshFilter filter(deHarshSettings[mode]);
+        return filter.process(x);
+    }
+    // PreserveAir may move only the fixed low-pass cutoff.  The dynamic
+    // suppression thresholds, attack/release and spectral envelope remain
+    // exactly those of the selected 弱/中/強/極 mode.
+    DeHarshSettings settings = deHarshSettings[mode];
+    settings.cutoffHz = cutoffOverrideHz;
+    DeHarshFilter filter(settings);
     return filter.process(x);
 }
 }

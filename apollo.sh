@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Build the bundled Apollo-only audio.cpp runtime. The model is an optional add-on
-# and is never downloaded or embedded here.
+# Build the bundled audio.cpp runtime used by the optional Apollo and
+# BS-RoFormer add-ons. Models are never downloaded or embedded here.
 set -euo pipefail
 cd "${0:A:h}"
 base="$PWD/.build"
@@ -45,15 +45,16 @@ for file in src/framework/audio/resampling.cpp src/framework/text/espeak_phonemi
 done
 sed -i '' 's#/opt/homebrew#/usr/local#g' "$src/model_specs/zipvoice.json"
 
-# Only the Apollo model family is linked. Tests, examples, model manager and ANE
-# are disabled so the shipped runtime stays small and fully offline. OpenMP is
-# off because Homebrew's current libomp bottle requires macOS 27 and would make
-# the macOS 15 app fail to load; Metal inference measured the same without it.
+# Only the Apollo and BS-RoFormer model families are linked. Tests, examples,
+# model manager and ANE are disabled so the shipped runtime stays small and
+# fully offline. OpenMP is off because Homebrew's current libomp bottle requires
+# macOS 27 and would make the macOS 15 app fail to load; Metal inference
+# measured the same without it.
 cmake -S "$src" -B "$build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DAUDIOCPP_MODEL_SET=custom \
-    -DAUDIOCPP_MODELS=apollo \
+    -DAUDIOCPP_MODELS=apollo,bs_roformer \
     -DAUDIOCPP_DEPLOYMENT_BUILD=ON \
     -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF \
     -DENGINE_ENABLE_METAL=ON \

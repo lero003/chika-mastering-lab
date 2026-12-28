@@ -10,12 +10,16 @@ enum Storage {
 enum AppDataSafety {
     private static let exportFolderPattern = #"^\d{4}-\d{2}-\d{2} \d{6} ((自然|強め|最高)補正|補正なし)"#
 
-    static func isProtectedDestination(_ url: URL, addonRoot: URL, addonFolder: URL) -> Bool {
-        let managed = [
+    static func isProtectedDestination(
+        _ url: URL, addonRoot: URL, addonFolder: URL,
+        extraAddonFolders: [URL] = []
+    ) -> Bool {
+        var managed = [
             addonRoot.appending(path:"Library",directoryHint:.isDirectory),
             addonRoot.appending(path:"analysis",directoryHint:.isDirectory),
             addonFolder,
         ]
+        managed.append(contentsOf: extraAddonFolders)
         return managed.contains { isSameOrDescendant(url,of:$0) }
     }
 
